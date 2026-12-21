@@ -45,9 +45,9 @@ jobs:
           cache-to: type=gha,mode=max,scope=115
       - name: Check desktop and download mount
         run: |
-          mkdir downloads
-          sudo chown 1000:1000 downloads
+          mkdir config downloads
           docker run -d --init --name life115 -e VNC_PASSWORD="$(openssl rand -base64 6)" \
+            -e PUID=1234 -e PGID=1235 -v "$PWD/config:/home/desktop" \
             --tmpfs /tmp:mode=1777 --tmpfs /tmp/.X11-unix:mode=1777 \
             -p 127.0.0.1:6080:6080 -v "$PWD/downloads:/downloads" "$IMAGE:$VERSION"
           trap 'docker logs life115; docker rm -f life115' EXIT
@@ -61,10 +61,11 @@ jobs:
               s.sendall(banner)
               assert s.recv(2, socket.MSG_WAITALL) == bytes([1, 2]), 'Expected VncAuth only'
           PY
-          docker exec life115 touch /home/desktop/Downloads/check
-          test -f downloads/check
+          docker exec -u 1234:1235 life115 touch /home/desktop/Downloads/check /home/desktop/.config/check
+          test "$(stat -c %u:%g downloads/check)" = 1234:1235
+          test "$(sudo stat -c %u:%g config/.config/check)" = 1234:1235
           sleep 10
-          docker exec life115 sh -c 'readlink /proc/[0-9]*/exe | grep -Fx /opt/115life/Life115'
+          docker exec -u 1234:1235 life115 sh -c 'readlink /proc/[0-9]*/exe | grep -Fx /opt/115life/Life115'
       - uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USER_NAME }}

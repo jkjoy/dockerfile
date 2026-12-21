@@ -13,14 +13,13 @@ RUN --mount=type=bind,source=115Life_37.3.3.deb,target=/tmp/115life.deb \
 RUN useradd -m -u 1000 desktop && \
     install -d -m 1777 /tmp/.X11-unix && \
     printf '%s\n' '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=vnc.html?autoconnect=true&amp;resize=scale"><a href="vnc.html?autoconnect=true&amp;resize=scale">打开 115</a>' > /usr/share/novnc/index.html && \
-    install -d -o desktop -g desktop /downloads /home/desktop/.config /home/desktop/.local/share /home/desktop/life115 && \
-    ln -s /home/desktop/life115 /opt/115life/life115 && \
-    ln -s /downloads /home/desktop/Downloads
+    install -d -o desktop -g desktop /downloads && \
+    ln -s /home/desktop/life115 /opt/115life/life115
 
 COPY --chmod=755 start.sh /usr/local/bin/start-115
 RUN sed -i 's/\r$//' /usr/local/bin/start-115
 ENV DISPLAY=:1 LANG=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1
-USER desktop
+ENV HOME=/home/desktop PUID=1000 PGID=1000
 WORKDIR /home/desktop
 EXPOSE 6080
-CMD ["dbus-run-session", "--", "/usr/local/bin/start-115"]
+CMD ["/usr/local/bin/start-115"]

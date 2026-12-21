@@ -2,11 +2,12 @@ services:
   life115:
     image: jkjoy/115:37.3.3
     platform: linux/amd64
-    build: .
     init: true
     restart: unless-stopped
     shm_size: 512m
     environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
       VNC_PASSWORD: "${VNC_PASSWORD:?Set an 8-character VNC_PASSWORD}"
     tmpfs:
       - /tmp:mode=1777
@@ -14,8 +15,5 @@ services:
     ports:
       - "127.0.0.1:6080:6080"
     volumes:
+      - "${CONFIG_DIR:-./config}:/home/desktop"
       - "${DOWNLOAD_DIR:-./downloads}:/downloads"
-      - profile:/home/desktop
-
-volumes:
-  profile:
