@@ -1,0 +1,67 @@
+name: Build and publish 115
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '115/**'
+      - '.github/workflows/115.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-115
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ secrets.DOCKER_USER_NAME }}/115
+      VERSION: '37.3.3'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify 115Life
+        working-directory: '115'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deb="115Life_${VERSION}.deb"
+          gh release download "115life-${VERSION}" --pattern "$deb"
+          echo "15f2aa665ac3e45ba530cdee71f0a83b1e06b982d84b0e45f0cf79278555b158  $deb" | sha256sum -c -
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./115
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          cache-from: type=gha,scope=115
+          cache-to: type=gha,mode=max,scope=115
+      - name: Check desktop and download mount
+        run: |
+          mkdir downloads
+          sudo chown 1000:1000 downloads
+          docker run -d --init --name life115 -p 127.0.0.1:6080:6080 -v "$PWD/downloads:/downloads" "$IMAGE:$VERSION"
+          trap 'docker logs life115; docker rm -f life115' EXIT
+          curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:6080/vnc.html -o /dev/null
+          docker exec life115 touch /home/desktop/Downloads/check
+          test -f downloads/check
+          sleep 10
+          docker top life115 -eo args | grep -F /usr/bin/115life
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USER_NAME }}
+          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
+      - name: Publish tested image
+        run: |
+          docker push "$IMAGE:$VERSION"
+          for tag in "${GITHUB_SHA::7}" latest; do
+            docker tag "$IMAGE:$VERSION" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

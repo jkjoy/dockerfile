@@ -1,0 +1,18 @@
+services:
+  life115:
+    image: jkjoy/115:37.3.3
+    platform: linux/amd64
+    build: .
+    init: true
+    restart: unless-stopped
+    shm_size: 512m
+    tmpfs:
+      - /tmp:mode=1777
+    ports:
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - "${DOWNLOAD_DIR:-./downloads}:/downloads"
+      - profile:/home/desktop
+
+volumes:
+  profile:

@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+FROM debian:bookworm-slim
+
+RUN --mount=type=bind,source=115Life_37.3.3.deb,target=/tmp/115life.deb \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        /tmp/115life.deb ca-certificates fonts-noto-cjk dbus-x11 \
+        tigervnc-standalone-server x11-utils openbox novnc websockify \
+        libgl1-mesa-dri libgl1 libice6 libsm6 && \
+    test -x /usr/bin/115life && test -f /usr/share/novnc/vnc.html && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 desktop && \
+    install -d -o desktop -g desktop /downloads && \
+    ln -s /downloads /home/desktop/Downloads
+
+COPY --chmod=755 start.sh /usr/local/bin/start-115
+RUN sed -i 's/\r$//' /usr/local/bin/start-115
+ENV DISPLAY=:1 LANG=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1
+USER desktop
+WORKDIR /opt/115life
+EXPOSE 6080
+CMD ["dbus-run-session", "--", "/usr/local/bin/start-115"]
