@@ -6,8 +6,11 @@ services:
     init: true
     restart: unless-stopped
     shm_size: 512m
+    environment:
+      VNC_PASSWORD: "${VNC_PASSWORD:?Set an 8-character VNC_PASSWORD}"
     tmpfs:
       - /tmp:mode=1777
+      - /tmp/.X11-unix:mode=1777
     ports:
       - "127.0.0.1:6080:6080"
     volumes:

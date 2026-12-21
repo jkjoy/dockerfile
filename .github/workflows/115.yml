@@ -47,9 +47,20 @@ jobs:
         run: |
           mkdir downloads
           sudo chown 1000:1000 downloads
-          docker run -d --init --name life115 -p 127.0.0.1:6080:6080 -v "$PWD/downloads:/downloads" "$IMAGE:$VERSION"
+          docker run -d --init --name life115 -e VNC_PASSWORD="$(openssl rand -base64 6)" \
+            --tmpfs /tmp:mode=1777 --tmpfs /tmp/.X11-unix:mode=1777 \
+            -p 127.0.0.1:6080:6080 -v "$PWD/downloads:/downloads" "$IMAGE:$VERSION"
           trap 'docker logs life115; docker rm -f life115' EXIT
           curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 http://127.0.0.1:6080/vnc.html -o /dev/null
+          curl -fsS http://127.0.0.1:6080/ | grep -F 'vnc.html?autoconnect=true&amp;resize=scale'
+          docker exec -i life115 python3 - <<'PY'
+          import socket
+          with socket.create_connection(('127.0.0.1', 5901), timeout=5) as s:
+              banner = s.recv(12, socket.MSG_WAITALL)
+              assert banner == b'RFB 003.008\n'
+              s.sendall(banner)
+              assert s.recv(2, socket.MSG_WAITALL) == bytes([1, 2]), 'Expected VncAuth only'
+          PY
           docker exec life115 touch /home/desktop/Downloads/check
           test -f downloads/check
           sleep 10
