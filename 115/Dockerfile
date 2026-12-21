@@ -11,13 +11,14 @@ RUN --mount=type=bind,source=115Life_37.3.3.deb,target=/tmp/115life.deb \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1000 desktop && \
-    install -d -o desktop -g desktop /downloads && \
+    install -d -o desktop -g desktop /downloads /home/desktop/.config /home/desktop/.local/share /home/desktop/life115 && \
+    ln -s /home/desktop/life115 /opt/115life/life115 && \
     ln -s /downloads /home/desktop/Downloads
 
 COPY --chmod=755 start.sh /usr/local/bin/start-115
 RUN sed -i 's/\r$//' /usr/local/bin/start-115
 ENV DISPLAY=:1 LANG=C.UTF-8 LIBGL_ALWAYS_SOFTWARE=1
 USER desktop
-WORKDIR /opt/115life
+WORKDIR /home/desktop
 EXPOSE 6080
 CMD ["dbus-run-session", "--", "/usr/local/bin/start-115"]
