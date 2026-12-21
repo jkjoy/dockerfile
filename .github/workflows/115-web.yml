@@ -1,0 +1,88 @@
+name: Build and publish 115 Web
+on:
+  push:
+    branches: [main]
+    paths: ['115-web/**', '.github/workflows/115-web.yml']
+  pull_request:
+    branches: [main]
+    paths: ['115-web/**', '.github/workflows/115-web.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: 115-web-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: 115-web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: 115-web/go.sum
+      - name: Verify Go modules and test with race detection
+        run: go mod verify && go test -race -timeout 120s ./... && go vet ./...
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build test image with Vue and Go
+        uses: docker/build-push-action@v7
+        with:
+          context: ./115-web
+          platforms: linux/amd64
+          cache-from: type=gha,scope=115-web
+          load: true
+          tags: local/115-web:dev
+      - name: Smoke test HTTP, auth and bind mounts
+        run: |
+          set -euo pipefail
+          export ADMIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$ADMIN_PASSWORD"
+          sandbox=$(mktemp -d "$RUNNER_TEMP/web115.XXXXXXXX")
+          cp compose.yaml "$sandbox/"
+          cd "$sandbox"
+          export COMPOSE_PROJECT_NAME=web115-test
+          trap 'docker compose logs; docker compose down' EXIT
+          docker compose up -d --no-build --pull never --wait --wait-timeout 90
+          curl -fsS http://127.0.0.1:8115/ | grep -i '<html'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8115/api/tasks)" = 401
+          curl -fsS -H 'X-115-Web: 1' -H 'Content-Type: application/json' -c "$RUNNER_TEMP/session" \
+            -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" http://127.0.0.1:8115/api/login
+          curl -fsS -b "$RUNNER_TEMP/session" http://127.0.0.1:8115/api/session | jq -e '.authenticated and .webQR and (.bound | not)'
+          curl -fsS -b "$RUNNER_TEMP/session" http://127.0.0.1:8115/api/tasks | jq -e '.tasks == []'
+          sudo test -s config/tasks.db
+          docker compose exec -T -u 1000:1000 web115 touch /downloads/check
+          test -f downloads/check
+          echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          username: ${{ secrets.DOCKER_USER_NAME }}
+          password: ${{ secrets.DOCKER_ACCESS_TOKEN }}
+      - name: Publish Linux amd64 and arm64 images to Docker Hub
+        uses: docker/build-push-action@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          context: ./115-web
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha,scope=115-web
+          cache-to: type=gha,mode=max,scope=115-web
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USER_NAME }}/115-web:latest
+            ${{ secrets.DOCKER_USER_NAME }}/115-web:${{ env.TAG }}
+      - name: Verify published platforms and tags
+        if: github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ secrets.DOCKER_USER_NAME }}/115-web
+        run: |
+          set -euo pipefail
+          for tag in latest "$TAG"; do
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" > "$RUNNER_TEMP/$tag.json"
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]' "$RUNNER_TEMP/$tag.json"
+          done
+          cmp "$RUNNER_TEMP/latest.json" "$RUNNER_TEMP/$TAG.json"

@@ -1,0 +1,13 @@
+*
+!go.mod
+!go.sum
+!*.go
+!internal/
+!internal/**
+!web/
+!web/**
+!entrypoint.sh
+!LICENSE.115driver
+web/node_modules
+web/dist
+web/.env*

@@ -1,0 +1,9 @@
+/config/
+/downloads/
+/.env
+/web/node_modules/
+/web/dist/
+/web115
+/*.exe
+/*.test
+*.log
