@@ -1,15 +1,14 @@
-FROM elixir:alpine
+ARG PLEROMA_VER=v2.12.0
+FROM git.pleroma.social/pleroma/pleroma:${PLEROMA_VER} AS release
 
-ARG PLEROMA_VER=v2.9.1
+FROM alpine:3.23
 ARG UID=911
 ARG GID=911
-ENV MIX_ENV=prod
+ENV HOME=/pleroma VIPS_BLOCK_UNTRUSTED=1
 
-RUN echo "http://nl.alpinelinux.org/alpine/latest-stable/main" >> /etc/apk/repositories \
-    && apk update \
-    && apk add git gcc g++ musl-dev make cmake file-dev \
+RUN apk add --no-cache vips vips-heif \
     exiftool imagemagick libmagic ncurses postgresql-client ffmpeg \
-    ca-certificates openssl-dev
+    ca-certificates
 
 RUN addgroup -g ${GID} pleroma \
     && adduser -h /pleroma -s /bin/false -D -G pleroma -u ${UID} pleroma
@@ -31,28 +30,25 @@ RUN chmod g-w /etc/pleroma/config.exs
 USER pleroma
 WORKDIR /pleroma
 
-RUN git clone -b develop https://git.pleroma.social/pleroma/pleroma.git /pleroma \
-    && git checkout ${PLEROMA_VER}
+COPY --from=release --chown=pleroma:pleroma /opt/pleroma/ /pleroma/
 
 RUN wget https://gitlab.com/soapbox-pub/soapbox/-/jobs/artifacts/v3.2.0/download?job=build-production -O soapbox-fe.zip
 RUN mkdir -p ${DATA}/static/frontends
 RUN busybox unzip -q -d ${DATA}/static/frontends/soapbox soapbox-fe.zip
 RUN rm soapbox-fe.zip
 
-RUN wget https://github.com/DejavuMoe/Smoji/archive/refs/heads/master.zip -O smoji.zip
+ARG SMOJI_REF=169ba0abd450479152921d4d32450ed07387ef30
+RUN wget https://codeload.github.com/DejavuMoe/Smoji/zip/${SMOJI_REF} -O smoji.zip
 RUN busybox unzip -q -d ${DATA}/static smoji.zip
-RUN mv ${DATA}/static/Smoji-master ${DATA}/static/emoji
+RUN mv ${DATA}/static/Smoji-${SMOJI_REF} ${DATA}/static/emoji
 RUN rm ${DATA}/static/emoji/.gitignore ${DATA}/static/emoji/LICENSE ${DATA}/static/emoji/README.md
 RUN rm smoji.zip
 
 COPY ./pleroma/static/* ${DATA}/static/frontends/soapbox/static/
 
-RUN echo "import Mix.Config" > config/prod.secret.exs \
-    && mix local.hex --force \
-    && mix local.rebar --force \
-    && mix deps.get --only prod \
-    && mkdir release \
-    && mix release --path /pleroma
+RUN test -x ./docker-entrypoint.sh && test -x ./bin/pleroma_ctl \
+    && test -s ${DATA}/static/frontends/soapbox/static/index.html \
+    && ./bin/pleroma version
 
 EXPOSE 4000
 
