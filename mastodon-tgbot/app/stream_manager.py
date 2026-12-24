@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any, Awaitable, Callable, Dict, Optional
+
+import aiohttp
+
+from app.db import AccountRecord, Database
+from app.mastodon_client import MastodonAPIError, MastodonClient
+
+logger = logging.getLogger(__name__)
+
+NotificationCallback = Callable[[AccountRecord, Dict[str, Any]], Awaitable[None]]
+AuthErrorCallback = Callable[[AccountRecord, str], Awaitable[None]]
+
+
+class StreamManager:
+    """Manages real-time WebSocket notification streams for all bound Mastodon accounts."""
+
+    BACKOFF_STEPS = (2, 5, 10, 20, 30, 60)
+
+    def __init__(
+        self,
+        *,
+        db: Database,
+        mastodon: MastodonClient,
+        on_notification: NotificationCallback,
+        on_auth_error: Optional[AuthErrorCallback] = None,
+        poll_interval_seconds: int = 30,
+        heartbeat_seconds: int = 30,
+    ) -> None:
+        self.db = db
+        self.mastodon = mastodon
+        self.on_notification = on_notification
+        self.on_auth_error = on_auth_error
+        self.poll_interval_seconds = poll_interval_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+        self._tasks: Dict[int, asyncio.Task[None]] = {}
+        self._stream_status: Dict[int, str] = {}
+
+    def get_status(self, account_row_id: int) -> str:
+        task = self._tasks.get(account_row_id)
+        if task is None or task.done():
+            return self._stream_status.get(account_row_id, "stopped")
+        return self._stream_status.get(account_row_id, "running")
+
+    async def start_all(self) -> None:
+        accounts = await self.db.list_all_streaming_accounts()
+        for account in accounts:
+            self.start_account(account)
+        logger.info("Started notification streams for %d account(s)", len(accounts))
+
+    def start_account(self, account: AccountRecord) -> None:
+        existing = self._tasks.get(account.id)
+        if existing and not existing.done():
+            existing.cancel()
+        self._stream_status[account.id] = "connecting"
+        task = asyncio.create_task(
+            self._run_account_loop(account.id),
+            name=f"masto-stream-{account.id}",
+        )
+        self._tasks[account.id] = task
+
+    async def stop_account(self, account_row_id: int) -> None:
+        task = self._tasks.pop(account_row_id, None)
+        self._stream_status[account_row_id] = "stopped"
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def stop_all(self) -> None:
+        ids = list(self._tasks.keys())
+        for account_id in ids:
+            await self.stop_account(account_id)
+
+    async def _dispatch_notification(
+        self, account: AccountRecord, notification: Dict[str, Any]
+    ) -> None:
+        notif_id = str(notification.get("id", "")).strip()
+        if not notif_id:
+            return
+
+        is_new = await self.db.mark_notification_delivered(account.id, notif_id)
+        if not is_new:
+            return
+
+        await self.db.update_last_notification_id(account.id, notif_id)
+        account.last_notification_id = notif_id
+
+        user = await self.db.get_user(account.telegram_user_id)
+        notif_type = str(notification.get("type", ""))
+        if user and notif_type and notif_type not in user.notify_types:
+            logger.debug(
+                "Filtered notification %s (%s) for account %s",
+                notif_id,
+                notif_type,
+                account.full_handle,
+            )
+            return
+
+        try:
+            await self.on_notification(account, notification)
+        except Exception:
+            logger.exception(
+                "Failed to deliver notification %s for %s to Telegram",
+                notif_id,
+                account.full_handle,
+            )
+
+    async def catch_up_notifications(self, account: AccountRecord) -> None:
+        """Fetch missed notifications since last_notification_id via REST API."""
+        notifications = await self.mastodon.get_notifications(
+            account.instance_url,
+            account.access_token,
+            since_id=account.last_notification_id,
+            limit=30,
+        )
+        if not notifications:
+            return
+
+        # If this is the very first sync without a baseline ID, record the newest ID
+        # without flooding the user with historical notifications.
+        if account.last_notification_id is None:
+            newest_id = str(notifications[0].get("id", "")).strip()
+            if newest_id:
+                await self.db.mark_notification_delivered(account.id, newest_id)
+                await self.db.update_last_notification_id(account.id, newest_id)
+                account.last_notification_id = newest_id
+            return
+
+        # Mastodon returns newest-first; dispatch oldest-first so timeline order is preserved.
+        for notif in reversed(notifications):
+            await self._dispatch_notification(account, notif)
+
+    async def _run_account_loop(self, account_row_id: int) -> None:
+        attempt = 0
+        preferred_stream = "user:notification"
+
+        while True:
+            account = await self.db.get_account_by_id(account_row_id)
+            if account is None or not account.streaming_enabled:
+                self._stream_status[account_row_id] = "stopped"
+                return
+
+            try:
+                # Catch up any missed notifications on start or reconnect
+                await self.catch_up_notifications(account)
+
+                streaming_base = await self.mastodon.get_streaming_url(
+                    account.instance_url, account.access_token
+                )
+                self._stream_status[account_row_id] = "connecting"
+                connected_at = time.monotonic()
+
+                async with self.mastodon.open_stream(
+                    streaming_base,
+                    account.access_token,
+                    stream=preferred_stream,
+                    heartbeat=float(self.heartbeat_seconds),
+                ) as ws:
+                    self._stream_status[account_row_id] = f"connected ({preferred_stream})"
+                    logger.info(
+                        "Connected Mastodon stream (%s) for %s",
+                        preferred_stream,
+                        account.full_handle,
+                    )
+                    attempt = 0
+
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._handle_ws_frame(account, msg.data)
+                        elif msg.type in (
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.ERROR,
+                        ):
+                            logger.warning(
+                                "WebSocket closed/errored for %s: type=%s",
+                                account.full_handle,
+                                msg.type,
+                            )
+                            break
+
+                # If connection stayed open briefly before closing, log and reconnect
+                if time.monotonic() - connected_at > 30:
+                    attempt = 0
+
+            except asyncio.CancelledError:
+                self._stream_status[account_row_id] = "stopped"
+                raise
+
+            except MastodonAPIError as exc:
+                if exc.status in (401, 403):
+                    logger.error(
+                        "Authorization failed for %s (HTTP %d): %s",
+                        account.full_handle,
+                        exc.status,
+                        exc.message,
+                    )
+                    self._stream_status[account_row_id] = "auth_error"
+                    await self.db.set_account_streaming(account_row_id, False)
+                    if self.on_auth_error:
+                        try:
+                            await self.on_auth_error(account, exc.message)
+                        except Exception:
+                            logger.exception("Failed to send auth error notice")
+                    return
+                logger.warning(
+                    "Mastodon API error on %s: %s", account.full_handle, exc
+                )
+
+            except aiohttp.WSServerHandshakeError as exc:
+                if exc.status in (401, 403):
+                    logger.error(
+                        "WebSocket auth rejected for %s (HTTP %d)",
+                        account.full_handle,
+                        exc.status,
+                    )
+                    self._stream_status[account_row_id] = "auth_error"
+                    await self.db.set_account_streaming(account_row_id, False)
+                    if self.on_auth_error:
+                        try:
+                            await self.on_auth_error(account, f"WebSocket 鉴权失败 (HTTP {exc.status})")
+                        except Exception:
+                            logger.exception("Failed to send auth error notice")
+                    return
+                if exc.status in (400, 404, 422) and preferred_stream == "user:notification":
+                    logger.info(
+                        "Stream 'user:notification' rejected on %s (HTTP %d), falling back to 'user'",
+                        account.full_handle,
+                        exc.status,
+                    )
+                    preferred_stream = "user"
+                    continue
+                logger.warning(
+                    "WebSocket handshake failed for %s (HTTP %d): %s",
+                    account.full_handle,
+                    exc.status,
+                    exc.message,
+                )
+
+            except Exception as exc:
+                logger.warning(
+                    "Stream error for %s: %s", account.full_handle, exc
+                )
+
+            # Reconnect backoff (plus polling fallback when WS is unstable)
+            delay = self.BACKOFF_STEPS[min(attempt, len(self.BACKOFF_STEPS) - 1)]
+            attempt += 1
+            if attempt >= 3:
+                delay = max(delay, self.poll_interval_seconds)
+                self._stream_status[account_row_id] = f"polling_fallback ({delay}s)"
+            else:
+                self._stream_status[account_row_id] = f"reconnecting ({delay}s)"
+            await asyncio.sleep(delay)
+
+    async def _handle_ws_frame(self, account: AccountRecord, raw_data: str) -> None:
+        if not raw_data or not raw_data.strip():
+            return
+        try:
+            frame = json.loads(raw_data)
+        except json.JSONDecodeError:
+            return
+
+        if not isinstance(frame, dict):
+            return
+
+        event = frame.get("event")
+        if event != "notification":
+            return
+
+        payload_raw = frame.get("payload")
+        if isinstance(payload_raw, str):
+            try:
+                payload = json.loads(payload_raw)
+            except json.JSONDecodeError:
+                return
+        elif isinstance(payload_raw, dict):
+            payload = payload_raw
+        else:
+            return
+
+        if isinstance(payload, dict):
+            await self._dispatch_notification(account, payload)

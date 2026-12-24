@@ -1,0 +1,22 @@
+services:
+  mastodon-tgbot:
+    image: jkjoy/mastodon-tgbot:latest
+    # 如需本地自行构建，可注释掉上方 image 并取消下方注释：
+    # build: .
+    container_name: mastodon-tgbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/bot.db
+    volumes:
+      - ./data:/app/data
+    # 如需通过宿主机代理访问（如 Clash/v2ray 监听在宿主机 7890），可取消下方注释，
+    # 并在 .env 中设置 PROXY_URL=http://host.docker.internal:7890
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,6 +1,10 @@
 # Docker Images
 Dockerfile
 
+## Mastodon Telegram Bot
+
+[mastodon-tgbot](mastodon-tgbot/README.md)：基于 Python 的多用户 Mastodon × Telegram 实时通知与交互机器人，支持 WebSocket 实时通知推送、内联按钮点赞/转嘟/收藏/回复、引用回复、首页时间线拉取（`/home`）、图文/多图发嘟及 HTTP/SOCKS5 代理。镜像为 `jkjoy/mastodon-tgbot:latest`（支持 amd64、arm64）。
+
 ## sub2api 图片工作台
 
 [sub2api-image](sub2api-image/README.md)：通过 sub2api 生成图片，游客/注册/付费用户每日分别可生成 3/10/100 张，支持管理员手动升级账号、个人历史浏览与原图下载；Node.js + SQLite，支持 Docker Compose 持久化部署。
