@@ -1,0 +1,18 @@
+services:
+  rss2telegram:
+    build: .
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN}
+      ALLOWED_USERS: ${ALLOWED_USERS:-}
+      CHECK_INTERVAL: ${CHECK_INTERVAL:-300}
+    volumes:
+      - rss-data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  rss-data:
