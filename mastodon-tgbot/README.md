@@ -1,8 +1,14 @@
 # Mastodon Telegram Bot
 
-一个基于 Python（`python-telegram-bot` + `aiohttp` + `aiosqlite`）构建的多用户 **Mastodon × Telegram 实时通知与交互机器人**，主打 **Docker 一键部署**。
+一个基于 Python（`python-telegram-bot` + `aiohttp` + `aiosqlite`）构建的多用户 **Fediverse（Mastodon / Pleroma / Akkoma / GoToSocial）× Telegram 实时通知与交互机器人**，主打 **Docker 一键部署**。
 
 ## 核心功能
+
+- **多后端兼容（Mastodon / Pleroma / Akkoma / GoToSocial）**
+  - 自动识别实例后端类型（`/api/v2/instance`、`/api/v1/instance`、`/nodeinfo/2.0`）。
+  - OAuth 注册与令牌交换严格使用 RFC 6749 表单编码（兼容 GoToSocial `/oauth/token`）；所有 ID 按字符串存储与分页，兼容 Mastodon Snowflake、Pleroma FlakeID 与 GoToSocial ULID。
+  - WebSocket 自动适配流名与鉴权方式（GoToSocial 使用 `stream=user` + `access_token` 查询参数，Pleroma/Akkoma 自动使用查询参数鉴权并在不支持时回退 `user` 流；禁用 WebSocket 的实例自动无感切换为 REST 轮询模式）。
+  - 媒体上传支持 `/api/v2/media` → `/api/v1/media` 自动降级（兼容旧版 Pleroma）；通知完整支持 Pleroma 表情回应（`pleroma:emoji_reaction`）与 GoToSocial/Pleroma 扩展可见性。
 
 - **实时通知推送（WebSocket Streaming + 断线补拉）**
   - 为每个已绑定的 Mastodon 账号维护独立的 `user:notification` WebSocket 长连接（不兼容实例自动降级到 `user` 流或 REST 轮询兜底）。

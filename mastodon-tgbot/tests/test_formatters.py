@@ -199,3 +199,28 @@ def test_format_timeline_status_reblog_and_nav_keyboard():
     cbs = [btn.callback_data for row in nav.inline_keyboard for btn in row]
     assert cbs == ["tl:more:1:outer-999:5", "tl:refresh:1:5"]
 
+
+def test_format_pleroma_reaction_and_gotosocial_ulid_nav():
+    notif = {
+        "id": "ApxNotif01",
+        "type": "pleroma:emoji_reaction",
+        "emoji": "🔥",
+        "account": {"id": "ApxUser1", "acct": "neo@pleroma.tld", "display_name": "Neo"},
+        "status": {
+            "id": "ApxPost01",
+            "visibility": "local",
+            "content": "<p>Pleroma local post</p>",
+            "media_attachments": [],
+        },
+    }
+    text = format_notification_message(_sample_account(), notif)
+    assert "表情回应 🔥" in text
+    assert "🏠 仅本站" in text
+
+    # GoToSocial 26-char ULID fits comfortably in 64-byte callback_data
+    ulid = "01JH23456789ABCDEFGHJKMNPQ"
+    nav = build_timeline_nav_keyboard(99, next_max_id=ulid, limit=10)
+    cbs = [btn.callback_data for row in nav.inline_keyboard for btn in row]
+    assert cbs == [f"tl:more:99:{ulid}:10", "tl:refresh:99:10"]
+
+

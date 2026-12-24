@@ -70,3 +70,69 @@ async def test_catch_up_baseline_order_dedup_and_filter(tmp_path):
         assert delivered == ["101", "102", "104"]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_manager_gotosocial_ws_404_falls_back_to_polling(tmp_path):
+    import asyncio
+    from unittest.mock import MagicMock
+    import aiohttp
+
+    db = Database(tmp_path / "gts_stream.db")
+    await db.init()
+    try:
+        acc = await db.upsert_account(
+            telegram_user_id=20,
+            chat_id=20,
+            instance_url="https://gts.example",
+            mastodon_account_id="01JHACC0000000000000000001",
+            acct="gtsuser",
+            username="gtsuser",
+            display_name="GTS User",
+            access_token="gts-tok",
+            last_notification_id="01JHNOTIF00000000000000001",
+        )
+
+        mastodon = AsyncMock()
+        mastodon.get_notifications = AsyncMock(return_value=[])
+        mastodon.get_instance_info = AsyncMock(
+            return_value={"software": "gotosocial", "streaming_url": "wss://gts.example"}
+        )
+
+        # Simulate GoToSocial instance with streaming disabled (HTTP 404)
+        class _FailWS:
+            async def __aenter__(self):
+                raise aiohttp.WSServerHandshakeError(
+                    request_info=MagicMock(),
+                    history=(),
+                    status=404,
+                    message="Not Found",
+                )
+
+            async def __aexit__(self, *args):
+                return None
+
+        mastodon.open_stream = MagicMock(return_value=_FailWS())
+
+        manager = StreamManager(
+            db=db,
+            mastodon=mastodon,
+            on_notification=AsyncMock(),
+            poll_interval_seconds=60,
+        )
+        manager.start_account(acc)
+        await asyncio.sleep(0.05)
+
+        assert manager.get_software(acc.id) == "gotosocial"
+        # GoToSocial should connect with stream='user' and use_query_token=True
+        mastodon.open_stream.assert_called_once()
+        ws_kwargs = mastodon.open_stream.call_args.kwargs
+        assert ws_kwargs["stream"] == "user"
+        assert ws_kwargs["use_query_token"] is True
+        # After 404 on 'user', cleanly switches to REST polling mode
+        assert manager.get_status(acc.id).startswith("polling")
+
+        await manager.stop_all()
+    finally:
+        await db.close()
+

@@ -40,12 +40,16 @@ class StreamManager:
         self.heartbeat_seconds = heartbeat_seconds
         self._tasks: Dict[int, asyncio.Task[None]] = {}
         self._stream_status: Dict[int, str] = {}
+        self._server_software: Dict[int, str] = {}
 
     def get_status(self, account_row_id: int) -> str:
         task = self._tasks.get(account_row_id)
         if task is None or task.done():
             return self._stream_status.get(account_row_id, "stopped")
         return self._stream_status.get(account_row_id, "running")
+
+    def get_software(self, account_row_id: int) -> str:
+        return self._server_software.get(account_row_id, "unknown")
 
     async def start_all(self) -> None:
         accounts = await self.db.list_all_streaming_accounts()
@@ -140,7 +144,11 @@ class StreamManager:
 
     async def _run_account_loop(self, account_row_id: int) -> None:
         attempt = 0
+        initialized_profile = False
         preferred_stream = "user:notification"
+        use_query_token = False
+        polling_only = False
+        streaming_base: Optional[str] = None
 
         while True:
             account = await self.db.get_account_by_id(account_row_id)
@@ -149,12 +157,38 @@ class StreamManager:
                 return
 
             try:
-                # Catch up any missed notifications on start or reconnect
+                # Catch up any missed notifications on start, reconnect, or polling tick
                 await self.catch_up_notifications(account)
 
-                streaming_base = await self.mastodon.get_streaming_url(
-                    account.instance_url, account.access_token
-                )
+                if polling_only:
+                    self._stream_status[account_row_id] = f"polling ({self.poll_interval_seconds}s)"
+                    attempt = 0
+                    await asyncio.sleep(self.poll_interval_seconds)
+                    continue
+
+                if not initialized_profile or streaming_base is None:
+                    info = await self.mastodon.get_instance_info(
+                        account.instance_url, account.access_token
+                    )
+                    software = str(info.get("software") or "unknown")
+                    streaming_base = str(info.get("streaming_url") or "")
+                    self._server_software[account_row_id] = software
+
+                    if software == "gotosocial":
+                        preferred_stream = "user"
+                        use_query_token = True
+                    elif software in ("pleroma", "akkoma"):
+                        preferred_stream = "user:notification"
+                        use_query_token = True
+                    initialized_profile = True
+                    logger.info(
+                        "Detected server software '%s' for %s (stream=%s, query_token=%s)",
+                        software,
+                        account.full_handle,
+                        preferred_stream,
+                        use_query_token,
+                    )
+
                 self._stream_status[account_row_id] = "connecting"
                 connected_at = time.monotonic()
 
@@ -163,10 +197,11 @@ class StreamManager:
                     account.access_token,
                     stream=preferred_stream,
                     heartbeat=float(self.heartbeat_seconds),
+                    use_query_token=use_query_token,
                 ) as ws:
                     self._stream_status[account_row_id] = f"connected ({preferred_stream})"
                     logger.info(
-                        "Connected Mastodon stream (%s) for %s",
+                        "Connected stream (%s) for %s",
                         preferred_stream,
                         account.full_handle,
                     )
@@ -187,7 +222,7 @@ class StreamManager:
                             )
                             break
 
-                # If connection stayed open briefly before closing, log and reconnect
+                # If connection stayed open briefly before closing, reset backoff
                 if time.monotonic() - connected_at > 30:
                     attempt = 0
 
@@ -212,11 +247,43 @@ class StreamManager:
                             logger.exception("Failed to send auth error notice")
                     return
                 logger.warning(
-                    "Mastodon API error on %s: %s", account.full_handle, exc
+                    "API error on %s: %s", account.full_handle, exc
                 )
 
             except aiohttp.WSServerHandshakeError as exc:
                 if exc.status in (401, 403):
+                    # Pleroma/GoToSocial may reject header-only WS auth even with a valid token.
+                    # Verify token via REST before treating as an auth error.
+                    token_valid = False
+                    try:
+                        await self.mastodon.verify_credentials(
+                            account.instance_url, account.access_token
+                        )
+                        token_valid = True
+                    except MastodonAPIError as verify_exc:
+                        if verify_exc.status not in (401, 403):
+                            token_valid = True
+                    except Exception:
+                        token_valid = True
+
+                    if token_valid and not use_query_token:
+                        logger.info(
+                            "WS header auth rejected on %s (HTTP %d) but REST token is valid; retrying with query access_token",
+                            account.full_handle,
+                            exc.status,
+                        )
+                        use_query_token = True
+                        continue
+
+                    if token_valid and use_query_token:
+                        logger.warning(
+                            "WS rejected on %s (HTTP %d) despite valid REST token; switching to REST polling mode",
+                            account.full_handle,
+                            exc.status,
+                        )
+                        polling_only = True
+                        continue
+
                     logger.error(
                         "WebSocket auth rejected for %s (HTTP %d)",
                         account.full_handle,
@@ -230,14 +297,24 @@ class StreamManager:
                         except Exception:
                             logger.exception("Failed to send auth error notice")
                     return
-                if exc.status in (400, 404, 422) and preferred_stream == "user:notification":
+
+                if exc.status in (400, 404, 405, 422, 501):
+                    if preferred_stream == "user:notification":
+                        logger.info(
+                            "Stream 'user:notification' rejected on %s (HTTP %d), falling back to 'user'",
+                            account.full_handle,
+                            exc.status,
+                        )
+                        preferred_stream = "user"
+                        continue
                     logger.info(
-                        "Stream 'user:notification' rejected on %s (HTTP %d), falling back to 'user'",
+                        "WebSocket streaming unavailable on %s (HTTP %d); switching to REST polling mode",
                         account.full_handle,
                         exc.status,
                     )
-                    preferred_stream = "user"
+                    polling_only = True
                     continue
+
                 logger.warning(
                     "WebSocket handshake failed for %s (HTTP %d): %s",
                     account.full_handle,

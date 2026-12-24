@@ -20,6 +20,8 @@ NOTIFICATION_LABELS: Dict[str, tuple[str, str]] = {
     "status": ("🔔", "订阅嘟文"),
     "update": ("✏️", "嘟文编辑"),
     "quote": ("💭", "引用嘟文"),
+    "pleroma:emoji_reaction": ("😀", "表情回应"),
+    "pleroma:chat_mention": ("🗨️", "私聊消息"),
 }
 
 VISIBILITY_LABELS: Dict[str, str] = {
@@ -34,6 +36,8 @@ VISIBILITY_SHORT: Dict[str, str] = {
     "unlisted": "🔓 不公开",
     "private": "🔒 仅关注者",
     "direct": "✉️ 私信",
+    "mutuals_only": "🤝 仅互关",
+    "local": "🏠 仅本站",
 }
 
 
@@ -260,6 +264,10 @@ def format_notification_message(
 ) -> str:
     notif_type = str(notification.get("type") or "unknown")
     icon, label = NOTIFICATION_LABELS.get(notif_type, ("🔔", f"通知 ({notif_type})"))
+    if notif_type == "pleroma:emoji_reaction":
+        emoji = str(notification.get("emoji") or "").strip()
+        if emoji:
+            label = f"表情回应 {emoji}"
     actor = notification.get("account") or {}
     status = notification.get("status")
 

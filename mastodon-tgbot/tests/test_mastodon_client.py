@@ -8,6 +8,7 @@ from app.mastodon_client import (
     MastodonAPIError,
     MastodonClient,
     derive_default_streaming_url,
+    detect_software_from_instance_payload,
     normalize_instance_url,
 )
 
@@ -110,4 +111,96 @@ async def test_get_home_timeline_params():
     assert args[0] == "GET"
     assert args[1] == "https://mastodon.social/api/v1/timelines/home"
     assert kwargs["params"] == {"limit": 10, "max_id": "501"}
+
+
+def test_detect_software_from_instance_payload():
+    assert detect_software_from_instance_payload({"version": "4.3.0"}) == "mastodon"
+    assert (
+        detect_software_from_instance_payload(
+            {"version": "2.7.2 (compatible; Pleroma 2.6.0)", "pleroma": {}}
+        )
+        == "pleroma"
+    )
+    assert (
+        detect_software_from_instance_payload({"version": "2.7.2 (compatible; Akkoma 3.13.0)"})
+        == "akkoma"
+    )
+    assert (
+        detect_software_from_instance_payload(
+            {"version": "0.17.1+git-abc123", "source_url": "https://github.com/superseriousbusiness/gotosocial"}
+        )
+        == "gotosocial"
+    )
+
+
+@pytest.mark.asyncio
+async def test_oauth_form_encoding_and_media_v1_fallback():
+    class _FakeResp:
+        def __init__(self, status: int, body: dict):
+            self.status = status
+            self.reason = "OK" if status < 400 else "Not Found"
+            self.headers = {"Content-Type": "application/json"}
+            self._body = body
+
+        async def json(self, content_type=None):
+            return self._body
+
+        async def text(self):
+            return str(self._body)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    fake_session = MagicMock()
+    fake_session.closed = False
+    fake_session.request = MagicMock(
+        side_effect=[
+            # exchange_code -> 200
+            _FakeResp(200, {"access_token": "gts-token"}),
+            # upload_media v2 -> 404 on older Pleroma
+            _FakeResp(404, {"error": "Not found"}),
+            # upload_media v1 fallback -> 200
+            _FakeResp(200, {"id": "ApxMedia123", "url": "https://pleroma.tld/media/1.jpg"}),
+        ]
+    )
+
+    client = MastodonClient(session=fake_session)
+    tok = await client.exchange_code(
+        "https://gts.example",
+        client_id="cid",
+        client_secret="csec",
+        code="auth-code",
+    )
+    assert tok["access_token"] == "gts-token"
+    # Must send form-encoded data (not JSON) for GoToSocial OAuth compatibility
+    oauth_call = fake_session.request.call_args_list[0]
+    assert oauth_call.kwargs["json"] is None
+    assert oauth_call.kwargs["data"]["grant_type"] == "authorization_code"
+
+    media = await client.upload_media(
+        "https://pleroma.tld",
+        "tok",
+        data=b"img-bytes",
+        filename="pic.jpg",
+        content_type="image/jpeg",
+    )
+    assert media["id"] == "ApxMedia123"
+    assert fake_session.request.call_args_list[1].args[1].endswith("/api/v2/media")
+    assert fake_session.request.call_args_list[2].args[1].endswith("/api/v1/media")
+
+
+def test_open_stream_query_token_option():
+    fake_session = MagicMock()
+    fake_session.closed = False
+    client = MastodonClient(session=fake_session)
+
+    client.open_stream("https://gts.example", "secret-tok", stream="user", use_query_token=True)
+    ws_url = fake_session.ws_connect.call_args.args[0]
+    assert ws_url.startswith("wss://gts.example/api/v1/streaming?")
+    assert "stream=user" in ws_url
+    assert "access_token=secret-tok" in ws_url
+
 

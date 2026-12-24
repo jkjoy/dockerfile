@@ -18,6 +18,7 @@ DEFAULT_NOTIFY_TYPES = (
     "status",
     "update",
     "quote",
+    "pleroma:emoji_reaction",
 )
 
 

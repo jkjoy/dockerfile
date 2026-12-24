@@ -3,7 +3,7 @@ Dockerfile
 
 ## Mastodon Telegram Bot
 
-[mastodon-tgbot](mastodon-tgbot/README.md)：基于 Python 的多用户 Mastodon × Telegram 实时通知与交互机器人，支持 WebSocket 实时通知推送、内联按钮点赞/转嘟/收藏/回复、引用回复、首页时间线拉取（`/home`）、图文/多图发嘟及 HTTP/SOCKS5 代理。镜像为 `jkjoy/mastodon-tgbot:latest`（支持 amd64、arm64）。
+[mastodon-tgbot](mastodon-tgbot/README.md)：基于 Python 的多用户 Fediverse（兼容 Mastodon、Pleroma / Akkoma、GoToSocial）× Telegram 实时通知与交互机器人，支持 WebSocket 实时通知推送（自动回退轮询）、内联按钮点赞/转嘟/收藏/回复、引用回复、首页时间线拉取（`/home`）、图文/多图发嘟及 HTTP/SOCKS5 代理。镜像为 `jkjoy/mastodon-tgbot:latest`（支持 amd64、arm64）。
 
 ## sub2api 图片工作台
 

@@ -42,8 +42,25 @@ def derive_default_streaming_url(instance_url: str) -> str:
     return f"{ws_scheme}://{parsed.netloc}"
 
 
+def detect_software_from_instance_payload(data: Dict[str, Any]) -> str:
+    """Detect Fediverse server software from /api/v1/instance or /api/v2/instance payload."""
+    if not isinstance(data, dict):
+        return "unknown"
+    version = str(data.get("version") or "").lower()
+    source_url = str(data.get("source_url") or "").lower()
+    if "gotosocial" in version or "gotosocial" in source_url:
+        return "gotosocial"
+    if "akkoma" in version or "akkoma" in source_url:
+        return "akkoma"
+    if "pleroma" in version or "pleroma" in source_url or isinstance(data.get("pleroma"), dict):
+        return "pleroma"
+    if version:
+        return "mastodon"
+    return "unknown"
+
+
 class MastodonClient:
-    """Async Mastodon REST + Streaming client with HTTP/SOCKS5 proxy support."""
+    """Async Fediverse (Mastodon / Pleroma / Akkoma / GoToSocial) REST + Streaming client."""
 
     OAUTH_SCOPES = "read write follow"
     OOB_REDIRECT_URI = "urn:ietf:wg:oauth:2.0:oob"
@@ -140,16 +157,19 @@ class MastodonClient:
         app_name: str,
         website: str,
     ) -> Dict[str, Any]:
+        # Form-encoded body is universally accepted by Mastodon, Pleroma/Akkoma, and GoToSocial
+        form_data: Dict[str, str] = {
+            "client_name": app_name,
+            "redirect_uris": self.OOB_REDIRECT_URI,
+            "scopes": self.OAUTH_SCOPES,
+        }
+        if website and website.startswith(("http://", "https://")):
+            form_data["website"] = website
         _, payload = await self._request(
             "POST",
             instance_url,
             "/api/v1/apps",
-            json_body={
-                "client_name": app_name,
-                "redirect_uris": self.OOB_REDIRECT_URI,
-                "scopes": self.OAUTH_SCOPES,
-                "website": website,
-            },
+            data=form_data,
         )
         return payload
 
@@ -172,11 +192,12 @@ class MastodonClient:
         client_secret: str,
         code: str,
     ) -> Dict[str, Any]:
+        # RFC 6749 form-encoded body is required by GoToSocial and supported by Mastodon & Pleroma
         _, payload = await self._request(
             "POST",
             instance_url,
             "/oauth/token",
-            json_body={
+            data={
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "redirect_uri": self.OOB_REDIRECT_URI,
@@ -198,24 +219,53 @@ class MastodonClient:
 
     # ---------- Instance & Streaming ----------
 
-    async def get_streaming_url(
+    async def get_instance_info(
         self, instance_url: str, access_token: Optional[str] = None
-    ) -> str:
+    ) -> Dict[str, Any]:
+        """Return normalized instance metadata: software name and streaming_url."""
+        software = "unknown"
+        streaming_url: Optional[str] = None
         for path in ("/api/v2/instance", "/api/v1/instance"):
             try:
                 _, data = await self._request(
                     "GET", instance_url, path, access_token=access_token
                 )
                 if isinstance(data, dict):
+                    detected = detect_software_from_instance_payload(data)
+                    if detected != "unknown" and software == "unknown":
+                        software = detected
                     streaming = (
                         data.get("configuration", {}).get("urls", {}).get("streaming")
                         or data.get("urls", {}).get("streaming_api")
                     )
                     if isinstance(streaming, str) and streaming.strip():
-                        return streaming.strip().rstrip("/")
+                        streaming_url = streaming.strip().rstrip("/")
+                    if software != "unknown" and streaming_url:
+                        break
             except Exception as exc:
                 logger.debug("Failed to query %s on %s: %s", path, instance_url, exc)
-        return derive_default_streaming_url(instance_url)
+
+        # Fallback: NodeInfo 2.0 for reliable Pleroma / Akkoma / GoToSocial detection
+        if software == "unknown":
+            try:
+                _, ni = await self._request("GET", instance_url, "/nodeinfo/2.0")
+                if isinstance(ni, dict):
+                    sw_name = str((ni.get("software") or {}).get("name") or "").lower()
+                    if sw_name in ("mastodon", "pleroma", "akkoma", "gotosocial"):
+                        software = sw_name
+            except Exception:
+                pass
+
+        return {
+            "software": software,
+            "streaming_url": streaming_url or derive_default_streaming_url(instance_url),
+        }
+
+    async def get_streaming_url(
+        self, instance_url: str, access_token: Optional[str] = None
+    ) -> str:
+        info = await self.get_instance_info(instance_url, access_token=access_token)
+        return str(info["streaming_url"])
 
     def open_stream(
         self,
@@ -224,13 +274,18 @@ class MastodonClient:
         *,
         stream: str = "user:notification",
         heartbeat: float = 30.0,
+        use_query_token: bool = False,
     ) -> aiohttp.client._WSRequestContextManager:
         base = streaming_base_url.rstrip("/")
         if base.startswith("https://"):
             base = "wss://" + base[len("https://") :]
         elif base.startswith("http://"):
             base = "ws://" + base[len("http://") :]
-        ws_url = f"{base}/api/v1/streaming?{urlencode({'stream': stream})}"
+        params: Dict[str, str] = {"stream": stream}
+        if use_query_token:
+            # Pleroma/Akkoma and GoToSocial commonly expect access_token in WS query params
+            params["access_token"] = access_token
+        ws_url = f"{base}/api/v1/streaming?{urlencode(params)}"
         headers = {"Authorization": f"Bearer {access_token}"}
         return self.session.ws_connect(
             ws_url,
@@ -469,20 +524,40 @@ class MastodonClient:
         description: Optional[str] = None,
         max_wait_seconds: int = 30,
     ) -> Dict[str, Any]:
-        form = aiohttp.FormData()
-        form.add_field("file", data, filename=filename, content_type=content_type)
-        if description:
-            form.add_field("description", description)
+        def _build_form() -> aiohttp.FormData:
+            form = aiohttp.FormData()
+            form.add_field("file", data, filename=filename, content_type=content_type)
+            if description:
+                form.add_field("description", description)
+            return form
 
-        status_code, payload = await self._request(
-            "POST",
-            instance_url,
-            "/api/v2/media",
-            access_token=access_token,
-            data=form,
-        )
+        try:
+            status_code, payload = await self._request(
+                "POST",
+                instance_url,
+                "/api/v2/media",
+                access_token=access_token,
+                data=_build_form(),
+            )
+        except MastodonAPIError as exc:
+            # Older Pleroma/Akkoma instances only expose /api/v1/media
+            if exc.status in (404, 405, 501):
+                logger.info(
+                    "/api/v2/media returned HTTP %d on %s, falling back to /api/v1/media",
+                    exc.status,
+                    instance_url,
+                )
+                status_code, payload = await self._request(
+                    "POST",
+                    instance_url,
+                    "/api/v1/media",
+                    access_token=access_token,
+                    data=_build_form(),
+                )
+            else:
+                raise
 
-        # Mastodon returns 202 when async processing is required (e.g. video/large images)
+        # Mastodon / GoToSocial return 202 when async processing is required (e.g. video/large images)
         media_id = payload.get("id") if isinstance(payload, dict) else None
         if status_code == 202 and media_id:
             deadline = asyncio.get_running_loop().time() + max_wait_seconds
@@ -494,6 +569,8 @@ class MastodonClient:
                     f"/api/v1/media/{media_id}",
                     access_token=access_token,
                 )
-                if check_code == 200 and isinstance(check_payload, dict) and check_payload.get("url"):
+                if check_code == 200 and isinstance(check_payload, dict) and (
+                    check_payload.get("url") or check_payload.get("preview_url")
+                ):
                     return check_payload
         return payload

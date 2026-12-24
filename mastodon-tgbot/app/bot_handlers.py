@@ -131,8 +131,8 @@ class BotController:
         await self.db.ensure_user(user.id, chat.id)
 
         text = (
-            "🐘 <b>Mastodon Telegram 实时助手</b>\n\n"
-            "支持实时接收 Mastodon 通知，并在 Telegram 中一键点赞、转嘟、收藏、回复与发嘟。\n\n"
+            "🐘 <b>Mastodon / Pleroma / GoToSocial Telegram 实时助手</b>\n\n"
+            "兼容 <b>Mastodon、Pleroma / Akkoma、GoToSocial</b> 实例，支持实时接收通知、拉取首页时间线，并在 Telegram 中一键点赞、转嘟、收藏、回复与发嘟。\n\n"
             "<b>常用命令：</b>\n"
             "• <code>/login mastodon.social</code> — OAuth 授权绑定账号\n"
             "• <code>/login_token 实例地址 Token</code> — 直接用 Access Token 绑定\n"
@@ -443,10 +443,14 @@ class BotController:
         lines = ["📡 <b>实时通知流状态</b>\n"]
         for acc in accounts:
             state = self.stream_manager.get_status(acc.id) if self.stream_manager else "stopped"
+            software = (
+                self.stream_manager.get_software(acc.id) if self.stream_manager else "unknown"
+            )
+            sw_part = f" | 后端: <code>{html.escape(software)}</code>" if software != "unknown" else ""
             star = " ⭐" if acc.id == active_id else ""
             lines.append(
                 f"• <b>{html.escape(acc.full_handle)}</b>{star}\n"
-                f"  状态: <code>{html.escape(state)}</code> | 推送开关: {'开启' if acc.streaming_enabled else '暂停'}"
+                f"  状态: <code>{html.escape(state)}</code>{sw_part} | 推送开关: {'开启' if acc.streaming_enabled else '暂停'}"
             )
         await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -625,7 +629,8 @@ class BotController:
         if not status_id:
             return
 
-        status_url = str(target.get("url") or "") or None
+        raw_url = str(target.get("url") or target.get("uri") or "").strip()
+        status_url = raw_url if raw_url.startswith(("http://", "https://")) else None
         status_author = target.get("account") or {}
         author_acct = (
             str(status_author.get("acct") or status_author.get("username") or "") or None
@@ -1511,11 +1516,14 @@ class BotController:
         has_status = isinstance(status, dict) and bool(status.get("id"))
 
         status_id = str(status["id"]) if has_status else None
-        status_url = (
-            str(status.get("url") or "")
+        raw_status_url = (
+            str(status.get("url") or status.get("uri") or "")
             if has_status
             else str(actor.get("url") or "")
-        ) or None
+        ).strip()
+        status_url = (
+            raw_status_url if raw_status_url.startswith(("http://", "https://")) else None
+        )
         status_author = (status.get("account") or {}) if has_status else actor
         author_acct = str(status_author.get("acct") or status_author.get("username") or "") or None
         is_own_status = (
