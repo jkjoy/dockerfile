@@ -131,6 +131,12 @@ def test_detect_software_from_instance_payload():
         )
         == "gotosocial"
     )
+    assert (
+        detect_software_from_instance_payload(
+            {"version": "0.5.0 (compatible; Hollo 0.5.0)", "source_url": "https://github.com/fedify-dev/hollo"}
+        )
+        == "hollo"
+    )
 
 
 @pytest.mark.asyncio

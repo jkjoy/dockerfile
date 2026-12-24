@@ -11,6 +11,7 @@ from app.bot_handlers import BotController
 from app.config import Settings
 from app.db import Database
 from app.mastodon_client import MastodonClient
+from app.misskey_client import MisskeyClient
 from app.stream_manager import StreamManager
 
 logger = logging.getLogger(__name__)
@@ -73,15 +74,19 @@ def build_application(settings: Settings) -> Application:
         await db.init()
         await mastodon.start()
 
+        misskey = MisskeyClient(mastodon)
+
         controller = BotController(
             settings=settings,
             db=db,
             mastodon=mastodon,
+            misskey=misskey,
             bot=app.bot,
         )
         stream_manager = StreamManager(
             db=db,
             mastodon=mastodon,
+            misskey=misskey,
             on_notification=controller.deliver_notification,
             on_auth_error=controller.deliver_auth_error,
             poll_interval_seconds=settings.poll_interval_seconds,

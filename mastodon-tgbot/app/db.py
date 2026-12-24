@@ -42,6 +42,7 @@ class AccountRecord:
     access_token: str
     last_notification_id: Optional[str]
     streaming_enabled: bool
+    platform: str = "mastodon"
 
     @property
     def full_handle(self) -> str:
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     access_token TEXT NOT NULL,
     last_notification_id TEXT,
     streaming_enabled INTEGER NOT NULL DEFAULT 1,
+    platform TEXT NOT NULL DEFAULT 'mastodon',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(telegram_user_id, instance_url, mastodon_account_id),
@@ -175,6 +177,13 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        # Lightweight schema migration for existing databases
+        cursor = await self._conn.execute("PRAGMA table_info(accounts)")
+        cols = {row["name"] for row in await cursor.fetchall()}
+        if "platform" not in cols:
+            await self._conn.execute(
+                "ALTER TABLE accounts ADD COLUMN platform TEXT NOT NULL DEFAULT 'mastodon'"
+            )
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -311,6 +320,8 @@ class Database:
     # ---------- Mastodon Accounts ----------
 
     def _row_to_account(self, row: aiosqlite.Row) -> AccountRecord:
+        keys = row.keys()
+        platform = str(row["platform"]) if "platform" in keys and row["platform"] else "mastodon"
         return AccountRecord(
             id=row["id"],
             telegram_user_id=row["telegram_user_id"],
@@ -323,6 +334,7 @@ class Database:
             access_token=self.cipher.decrypt(row["access_token"]),
             last_notification_id=row["last_notification_id"],
             streaming_enabled=bool(row["streaming_enabled"]),
+            platform=platform,
         )
 
     async def upsert_account(
@@ -337,6 +349,7 @@ class Database:
         display_name: str,
         access_token: str,
         last_notification_id: Optional[str] = None,
+        platform: str = "mastodon",
     ) -> AccountRecord:
         await self.ensure_user(telegram_user_id, chat_id)
         now = int(time.time())
@@ -346,9 +359,9 @@ class Database:
             INSERT INTO accounts (
                 telegram_user_id, chat_id, instance_url, mastodon_account_id,
                 acct, username, display_name, access_token,
-                last_notification_id, streaming_enabled, created_at, updated_at
+                last_notification_id, streaming_enabled, platform, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(telegram_user_id, instance_url, mastodon_account_id) DO UPDATE SET
                 chat_id = excluded.chat_id,
                 acct = excluded.acct,
@@ -356,6 +369,7 @@ class Database:
                 display_name = excluded.display_name,
                 access_token = excluded.access_token,
                 streaming_enabled = 1,
+                platform = excluded.platform,
                 updated_at = excluded.updated_at
             """,
             (
@@ -368,6 +382,7 @@ class Database:
                 display_name,
                 enc_token,
                 last_notification_id,
+                platform,
                 now,
                 now,
             ),

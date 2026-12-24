@@ -10,6 +10,7 @@ import aiohttp
 
 from app.db import AccountRecord, Database
 from app.mastodon_client import MastodonAPIError, MastodonClient
+from app.misskey_client import MisskeyClient, normalize_misskey_notification
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +30,13 @@ class StreamManager:
         mastodon: MastodonClient,
         on_notification: NotificationCallback,
         on_auth_error: Optional[AuthErrorCallback] = None,
+        misskey: Optional[MisskeyClient] = None,
         poll_interval_seconds: int = 30,
         heartbeat_seconds: int = 30,
     ) -> None:
         self.db = db
         self.mastodon = mastodon
+        self.misskey = misskey or MisskeyClient(mastodon)
         self.on_notification = on_notification
         self.on_auth_error = on_auth_error
         self.poll_interval_seconds = poll_interval_seconds
@@ -119,7 +122,8 @@ class StreamManager:
 
     async def catch_up_notifications(self, account: AccountRecord) -> None:
         """Fetch missed notifications since last_notification_id via REST API."""
-        notifications = await self.mastodon.get_notifications(
+        client = self.misskey if account.platform == "misskey" else self.mastodon
+        notifications = await client.get_notifications(
             account.instance_url,
             account.access_token,
             since_id=account.last_notification_id,
@@ -156,6 +160,10 @@ class StreamManager:
                 self._stream_status[account_row_id] = "stopped"
                 return
 
+            if account.platform == "misskey":
+                await self._run_misskey_loop(account_row_id)
+                return
+
             try:
                 # Catch up any missed notifications on start, reconnect, or polling tick
                 await self.catch_up_notifications(account)
@@ -174,7 +182,20 @@ class StreamManager:
                     streaming_base = str(info.get("streaming_url") or "")
                     self._server_software[account_row_id] = software
 
-                    if software == "gotosocial":
+                    if software in ("hollo", "snac"):
+                        # Hollo / snac expose Mastodon REST API without full WS streaming
+                        polling_only = True
+                        initialized_profile = True
+                        self._stream_status[account_row_id] = f"polling ({self.poll_interval_seconds}s)"
+                        logger.info(
+                            "Detected '%s' for %s; using REST polling mode (%ds)",
+                            software,
+                            account.full_handle,
+                            self.poll_interval_seconds,
+                        )
+                        await asyncio.sleep(self.poll_interval_seconds)
+                        continue
+                    elif software == "gotosocial":
                         preferred_stream = "user"
                         use_query_token = True
                     elif software in ("pleroma", "akkoma"):
@@ -365,3 +386,157 @@ class StreamManager:
 
         if isinstance(payload, dict):
             await self._dispatch_notification(account, payload)
+
+    async def _run_misskey_loop(self, account_row_id: int) -> None:
+        attempt = 0
+        polling_only = False
+        detected_done = False
+
+        while True:
+            account = await self.db.get_account_by_id(account_row_id)
+            if account is None or not account.streaming_enabled:
+                self._stream_status[account_row_id] = "stopped"
+                return
+
+            try:
+                if not detected_done:
+                    sw = await self.misskey.detect_software(account.instance_url)
+                    self._server_software[account_row_id] = sw or "misskey"
+                    detected_done = True
+
+                await self.catch_up_notifications(account)
+
+                if polling_only:
+                    self._stream_status[account_row_id] = f"polling ({self.poll_interval_seconds}s)"
+                    attempt = 0
+                    await asyncio.sleep(self.poll_interval_seconds)
+                    continue
+
+                self._stream_status[account_row_id] = "connecting"
+                connected_at = time.monotonic()
+
+                async with self.misskey.open_stream(
+                    account.instance_url,
+                    account.access_token,
+                    heartbeat=float(self.heartbeat_seconds),
+                ) as ws:
+                    await ws.send_json(
+                        {
+                            "type": "connect",
+                            "body": {"channel": "main", "id": "main-notif"},
+                        }
+                    )
+                    self._stream_status[account_row_id] = "connected (main)"
+                    logger.info("Connected Misskey stream (main) for %s", account.full_handle)
+                    attempt = 0
+
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._handle_misskey_ws_frame(account, msg.data)
+                        elif msg.type in (
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.ERROR,
+                        ):
+                            logger.warning(
+                                "Misskey WebSocket closed/errored for %s: type=%s",
+                                account.full_handle,
+                                msg.type,
+                            )
+                            break
+
+                if time.monotonic() - connected_at > 30:
+                    attempt = 0
+
+            except asyncio.CancelledError:
+                self._stream_status[account_row_id] = "stopped"
+                raise
+
+            except MastodonAPIError as exc:
+                if exc.status in (401, 403):
+                    self._stream_status[account_row_id] = "auth_error"
+                    await self.db.set_account_streaming(account_row_id, False)
+                    if self.on_auth_error:
+                        try:
+                            await self.on_auth_error(account, exc.message)
+                        except Exception:
+                            logger.exception("Failed to send Misskey auth error notice")
+                    return
+                logger.warning("Misskey API error on %s: %s", account.full_handle, exc)
+
+            except aiohttp.WSServerHandshakeError as exc:
+                if exc.status in (401, 403):
+                    token_valid = False
+                    try:
+                        await self.misskey.verify_credentials(
+                            account.instance_url, account.access_token
+                        )
+                        token_valid = True
+                    except MastodonAPIError as verify_exc:
+                        if verify_exc.status not in (401, 403):
+                            token_valid = True
+                    except Exception:
+                        token_valid = True
+
+                    if token_valid:
+                        polling_only = True
+                        continue
+
+                    self._stream_status[account_row_id] = "auth_error"
+                    await self.db.set_account_streaming(account_row_id, False)
+                    if self.on_auth_error:
+                        try:
+                            await self.on_auth_error(account, f"Misskey WebSocket 鉴权失败 (HTTP {exc.status})")
+                        except Exception:
+                            logger.exception("Failed to send Misskey auth error notice")
+                    return
+
+                if exc.status in (400, 404, 405, 501):
+                    logger.info(
+                        "Misskey WebSocket unavailable on %s (HTTP %d); switching to REST polling",
+                        account.full_handle,
+                        exc.status,
+                    )
+                    polling_only = True
+                    continue
+
+                logger.warning(
+                    "Misskey WS handshake failed for %s (HTTP %d): %s",
+                    account.full_handle,
+                    exc.status,
+                    exc.message,
+                )
+
+            except Exception as exc:
+                logger.warning("Misskey stream error for %s: %s", account.full_handle, exc)
+
+            delay = self.BACKOFF_STEPS[min(attempt, len(self.BACKOFF_STEPS) - 1)]
+            attempt += 1
+            if attempt >= 3:
+                delay = max(delay, self.poll_interval_seconds)
+                self._stream_status[account_row_id] = f"polling_fallback ({delay}s)"
+            else:
+                self._stream_status[account_row_id] = f"reconnecting ({delay}s)"
+            await asyncio.sleep(delay)
+
+    async def _handle_misskey_ws_frame(self, account: AccountRecord, raw_data: str) -> None:
+        if not raw_data or not raw_data.strip():
+            return
+        try:
+            frame = json.loads(raw_data)
+        except json.JSONDecodeError:
+            return
+
+        if not isinstance(frame, dict) or frame.get("type") != "channel":
+            return
+
+        body = frame.get("body")
+        if not isinstance(body, dict) or body.get("type") != "notification":
+            return
+
+        notif_payload = body.get("body")
+        if not isinstance(notif_payload, dict):
+            return
+
+        normalized = normalize_misskey_notification(notif_payload, account.instance_url)
+        await self._dispatch_notification(account, normalized)

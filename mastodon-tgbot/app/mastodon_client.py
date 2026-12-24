@@ -48,6 +48,8 @@ def detect_software_from_instance_payload(data: Dict[str, Any]) -> str:
         return "unknown"
     version = str(data.get("version") or "").lower()
     source_url = str(data.get("source_url") or "").lower()
+    if "hollo" in version or "hollo" in source_url:
+        return "hollo"
     if "gotosocial" in version or "gotosocial" in source_url:
         return "gotosocial"
     if "akkoma" in version or "akkoma" in source_url:
@@ -245,13 +247,21 @@ class MastodonClient:
             except Exception as exc:
                 logger.debug("Failed to query %s on %s: %s", path, instance_url, exc)
 
-        # Fallback: NodeInfo 2.0 for reliable Pleroma / Akkoma / GoToSocial detection
+        # Fallback: NodeInfo 2.0 for reliable Pleroma / Akkoma / GoToSocial / Hollo detection
         if software == "unknown":
             try:
                 _, ni = await self._request("GET", instance_url, "/nodeinfo/2.0")
                 if isinstance(ni, dict):
                     sw_name = str((ni.get("software") or {}).get("name") or "").lower()
-                    if sw_name in ("mastodon", "pleroma", "akkoma", "gotosocial"):
+                    if sw_name in (
+                        "mastodon",
+                        "pleroma",
+                        "akkoma",
+                        "gotosocial",
+                        "hollo",
+                        "takahe",
+                        "snac",
+                    ):
                         software = sw_name
             except Exception:
                 pass

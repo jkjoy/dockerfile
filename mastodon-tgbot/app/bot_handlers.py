@@ -5,8 +5,9 @@ import html
 import logging
 import mimetypes
 import re
+import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from telegram import (
     Bot,
@@ -42,6 +43,7 @@ from app.formatters import (
     format_timeline_status_message,
 )
 from app.mastodon_client import MastodonAPIError, MastodonClient, normalize_instance_url
+from app.misskey_client import MisskeyClient
 from app.stream_manager import StreamManager
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,14 @@ class PendingOAuthLogin:
     awaiting_instance: bool = False
 
 
+@dataclass
+class PendingMiAuthLogin:
+    user_id: int
+    chat_id: int
+    instance_url: str
+    software: str
+
+
 class BotController:
     """Handles all Telegram commands, callbacks, replies, posting, and notification delivery."""
 
@@ -68,17 +78,23 @@ class BotController:
         db: Database,
         mastodon: MastodonClient,
         bot: Bot,
+        misskey: Optional[MisskeyClient] = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.mastodon = mastodon
+        self.misskey = misskey or MisskeyClient(mastodon)
         self.bot = bot
         self.stream_manager: Optional[StreamManager] = None
 
         self._pending_logins: Dict[int, PendingOAuthLogin] = {}
+        self._pending_miauth: Dict[str, PendingMiAuthLogin] = {}
         self._pending_replies: Dict[Tuple[int, int], int] = {}  # (chat_id, user_id) -> link_id
         self._media_groups: Dict[Tuple[int, str], List[Message]] = {}
         self._media_group_tasks: Dict[Tuple[int, str], asyncio.Task[None]] = {}
+
+    def _client_for(self, account: AccountRecord) -> Union[MastodonClient, MisskeyClient]:
+        return self.misskey if account.platform == "misskey" else self.mastodon
 
     def attach_stream_manager(self, manager: StreamManager) -> None:
         self.stream_manager = manager
@@ -131,10 +147,10 @@ class BotController:
         await self.db.ensure_user(user.id, chat.id)
 
         text = (
-            "🐘 <b>Mastodon / Pleroma / GoToSocial Telegram 实时助手</b>\n\n"
-            "兼容 <b>Mastodon、Pleroma / Akkoma、GoToSocial</b> 实例，支持实时接收通知、拉取首页时间线，并在 Telegram 中一键点赞、转嘟、收藏、回复与发嘟。\n\n"
+            "🐘 <b>Fediverse Telegram 实时助手</b>\n\n"
+            "兼容 <b>Mastodon、Pleroma / Akkoma、GoToSocial、Hollo、Misskey / Sharkey / Firefish</b> 实例，支持实时接收通知、拉取首页时间线，并在 Telegram 中一键点赞、转嘟/转帖、收藏、回复与发帖。\n\n"
             "<b>常用命令：</b>\n"
-            "• <code>/login mastodon.social</code> — OAuth 授权绑定账号\n"
+            "• <code>/login 实例域名</code> — 自动识别实例类型并授权绑定（OAuth / MiAuth）\n"
             "• <code>/login_token 实例地址 Token</code> — 直接用 Access Token 绑定\n"
             "• <code>/accounts</code> — 查看、切换、暂停或解绑账号\n"
             "• <code>/home [条数]</code> — 查看/拉取首页时间线（默认 5 条，支持翻页）\n"
@@ -196,6 +212,41 @@ class BotController:
             instance_url = normalize_instance_url(raw_instance)
         except ValueError as exc:
             await message.reply_text(f"❌ {exc}")
+            return
+
+        # Auto-detect Misskey / Sharkey / Firefish instances and use MiAuth
+        misskey_sw: Optional[str] = None
+        try:
+            misskey_sw = await self.misskey.detect_software(instance_url)
+        except Exception as exc:
+            logger.debug("Misskey probe failed on %s: %s", instance_url, exc)
+
+        if misskey_sw:
+            session_id = uuid.uuid4().hex
+            self._pending_miauth[session_id] = PendingMiAuthLogin(
+                user_id=telegram_user_id,
+                chat_id=message.chat_id,
+                instance_url=instance_url,
+                software=misskey_sw,
+            )
+            auth_url = self.misskey.build_miauth_url(
+                instance_url,
+                session_id,
+                app_name=self.settings.app_name,
+            )
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"🔐 前往 {misskey_sw} 授权 (MiAuth)", url=auth_url)],
+                    [InlineKeyboardButton("✅ 我已完成授权，点击验证绑定", callback_data=f"miauth:{session_id}")],
+                ]
+            )
+            await message.reply_text(
+                f"已检测到 <b>{html.escape(misskey_sw)}</b> 实例：<b>{html.escape(instance_url)}</b>\n\n"
+                "1️⃣ 点击上方链接前往浏览器同意授权\n"
+                "2️⃣ 授权完成后回到这里，点击下方 <b>「✅ 我已完成授权」</b> 按钮即可完成绑定（无需复制授权码）。",
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
             return
 
         try:
@@ -260,11 +311,14 @@ class BotController:
 
         try:
             instance_url = normalize_instance_url(raw_instance)
+            misskey_sw = await self.misskey.detect_software(instance_url)
+            platform = "misskey" if misskey_sw else "mastodon"
             account = await self._bind_account_with_token(
                 telegram_user_id=user.id,
                 chat_id=chat.id,
                 instance_url=instance_url,
                 access_token=token,
+                platform=platform,
             )
         except Exception as exc:
             await self.bot.send_message(chat_id=chat.id, text=f"❌ 绑定失败：{exc}")
@@ -274,7 +328,7 @@ class BotController:
             chat_id=chat.id,
             text=(
                 f"✅ 账号绑定成功：<b>{html.escape(account.full_handle)}</b>\n"
-                f"实时通知流已自动启动，已设为当前默认发嘟账号。"
+                f"实时通知流已自动启动，已设为当前默认账号。"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -286,8 +340,10 @@ class BotController:
         chat_id: int,
         instance_url: str,
         access_token: str,
+        platform: str = "mastodon",
     ) -> AccountRecord:
-        profile = await self.mastodon.verify_credentials(instance_url, access_token)
+        client = self.misskey if platform == "misskey" else self.mastodon
+        profile = await client.verify_credentials(instance_url, access_token)
         mastodon_account_id = str(profile["id"])
         username = str(profile.get("username") or "")
         acct = str(profile.get("acct") or username)
@@ -296,7 +352,7 @@ class BotController:
         # Grab latest notification ID so first connect won't flood historical alerts
         last_notif_id: Optional[str] = None
         try:
-            recent = await self.mastodon.get_notifications(
+            recent = await client.get_notifications(
                 instance_url, access_token, limit=1
             )
             if recent:
@@ -314,6 +370,7 @@ class BotController:
             display_name=display_name,
             access_token=access_token,
             last_notification_id=last_notif_id,
+            platform=platform,
         )
         if last_notif_id:
             await self.db.mark_notification_delivered(account.id, last_notif_id)
@@ -552,7 +609,7 @@ class BotController:
         max_id: Optional[str] = None,
     ) -> int:
         try:
-            statuses = await self.mastodon.get_home_timeline(
+            statuses = await self._client_for(account).get_home_timeline(
                 account.instance_url,
                 account.access_token,
                 limit=limit,
@@ -937,7 +994,7 @@ class BotController:
 
             tg_file = await self.bot.get_file(file_id)
             raw_bytes = bytes(await tg_file.download_as_bytearray())
-            uploaded = await self.mastodon.upload_media(
+            uploaded = await self._client_for(account).upload_media(
                 account.instance_url,
                 account.access_token,
                 data=raw_bytes,
@@ -1021,7 +1078,7 @@ class BotController:
             return
 
         try:
-            posted = await self.mastodon.create_status(
+            posted = await self._client_for(account).create_status(
                 account.instance_url,
                 account.access_token,
                 status=body,
@@ -1096,6 +1153,8 @@ class BotController:
             await self._handle_config_callback(query, user.id, data)
         elif data.startswith("tl:"):
             await self._handle_timeline_callback(query, user.id, data)
+        elif data.startswith("miauth:"):
+            await self._handle_miauth_callback(query, user.id, data)
         else:
             await query.answer("未知操作")
 
@@ -1176,7 +1235,7 @@ class BotController:
                 await query.answer("仅可删除自己发布的嘟文", show_alert=True)
                 return
             try:
-                await self.mastodon.delete_status(
+                await self._client_for(account).delete_status(
                     account.instance_url, account.access_token, link.status_id
                 )
             except MastodonAPIError as exc:
@@ -1190,15 +1249,16 @@ class BotController:
                 pass
             return
 
+        client = self._client_for(account)
         try:
             if action == "fav" and link.status_id:
                 if link.favourited:
-                    res = await self.mastodon.unfavourite(
+                    res = await client.unfavourite(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "已取消点赞"
                 else:
-                    res = await self.mastodon.favourite(
+                    res = await client.favourite(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "❤️ 点赞成功"
@@ -1211,12 +1271,12 @@ class BotController:
 
             elif action == "reb" and link.status_id:
                 if link.reblogged:
-                    res = await self.mastodon.unreblog(
+                    res = await client.unreblog(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "已取消转嘟"
                 else:
-                    res = await self.mastodon.reblog(
+                    res = await client.reblog(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "🔁 转嘟成功"
@@ -1228,12 +1288,12 @@ class BotController:
 
             elif action == "bmk" and link.status_id:
                 if link.bookmarked:
-                    res = await self.mastodon.unbookmark(
+                    res = await client.unbookmark(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "已取消收藏"
                 else:
-                    res = await self.mastodon.bookmark(
+                    res = await client.bookmark(
                         account.instance_url, account.access_token, link.status_id
                     )
                     toast = "🔖 收藏成功"
@@ -1244,12 +1304,12 @@ class BotController:
 
             elif action == "flw" and link.remote_account_id:
                 if link.following:
-                    res = await self.mastodon.unfollow_account(
+                    res = await client.unfollow_account(
                         account.instance_url, account.access_token, link.remote_account_id
                     )
                     toast = "已取消关注"
                 else:
-                    res = await self.mastodon.follow_account(
+                    res = await client.follow_account(
                         account.instance_url, account.access_token, link.remote_account_id
                     )
                     toast = "✅ 已发送关注"
@@ -1260,12 +1320,12 @@ class BotController:
 
             elif action in ("facc", "frej") and link.remote_account_id:
                 if action == "facc":
-                    await self.mastodon.accept_follow_request(
+                    await client.accept_follow_request(
                         account.instance_url, account.access_token, link.remote_account_id
                     )
                     toast = "✅ 已同意关注请求"
                 else:
-                    await self.mastodon.reject_follow_request(
+                    await client.reject_follow_request(
                         account.instance_url, account.access_token, link.remote_account_id
                     )
                     toast = "已拒绝关注请求"
@@ -1501,6 +1561,46 @@ class BotController:
             return
 
         await query.answer("未知时间线操作", show_alert=True)
+
+    async def _handle_miauth_callback(
+        self, query: Any, user_id: int, data: str
+    ) -> None:
+        session_id = data.split(":", 1)[1].strip()
+        pending = self._pending_miauth.get(session_id)
+        if pending is None:
+            await query.answer("该授权会话已过期，请重新运行 /login", show_alert=True)
+            return
+        if pending.user_id != user_id:
+            await query.answer("仅发起授权的用户可确认绑定", show_alert=True)
+            return
+
+        try:
+            checked = await self.misskey.check_miauth(pending.instance_url, session_id)
+            account = await self._bind_account_with_token(
+                telegram_user_id=user_id,
+                chat_id=pending.chat_id,
+                instance_url=pending.instance_url,
+                access_token=str(checked["token"]),
+                platform="misskey",
+            )
+        except MastodonAPIError as exc:
+            await query.answer(exc.message[:180], show_alert=True)
+            return
+        except Exception as exc:
+            logger.exception("MiAuth check failed on %s", pending.instance_url)
+            await query.answer(f"验证失败: {str(exc)[:140]}", show_alert=True)
+            return
+
+        self._pending_miauth.pop(session_id, None)
+        await query.answer("✅ 授权并绑定成功！")
+        try:
+            await query.edit_message_text(
+                f"✅ <b>{html.escape(pending.software)}</b> 账号绑定成功：<b>{html.escape(account.full_handle)}</b>\n"
+                f"实时通知流已自动启动，已设为当前默认账号。",
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            pass
 
     # ---------- Real-Time Notification Delivery ----------
 
