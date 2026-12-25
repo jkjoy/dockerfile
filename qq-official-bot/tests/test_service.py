@@ -6,8 +6,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+import feedparser
+
 from app import create_app
 from bot_service import DeliveryError, OfficialClient, Settings
+import rss
+from subscriptions import subscriptions
 
 
 class Clock:
@@ -24,12 +28,14 @@ class Clock:
 class FakeQQ:
     def __init__(self):
         self.calls = []
+        self.replies = []
         self.failures = {}
         self.lock = threading.Lock()
 
-    def send(self, kind, openid, content):
+    def send(self, kind, openid, content, reply_to=None):
         with self.lock:
             self.calls.append((kind, openid, content))
+            self.replies.append(reply_to)
             failures = self.failures.get(openid, [])
             if failures:
                 raise failures.pop(0)
@@ -44,6 +50,7 @@ class ServiceTests(unittest.TestCase):
         self.config = {
             "QQ_APP_ID": "123456789", "QQ_APP_SECRET": "test-app-secret-not-a-real-key",
             "BOT_API_TOKEN": "test-management-token-" + "x" * 32,
+            "QQ_ALLOWED_USERS": "USER_1,USER_2,MEMBER_1", "QQ_ALLOWED_GROUPS": "GROUP_1",
             "BOT_DATA_DIR": self.directory.name,
         }
         self.app = create_app(self.config, client=self.qq, clock=self.clock)
@@ -89,6 +96,84 @@ class ServiceTests(unittest.TestCase):
         response = self.client.get("/api/notifications/" + notification_id, headers=self.headers)
         self.assertEqual(response.status_code, 200)
         return response.get_json()
+
+    def rss_event(self, text, msg_id, user='USER_1', group=None, **options):
+        data = {'id': msg_id, 'content': text, 'author': {'user_openid': user}}
+        if group:
+            data.update(group_openid=group, content='<@!123456789> ' + text, author={'member_openid': user})
+        return self.event({'op': 0, 'id': 'event-' + msg_id, 'd': data,
+                           't': 'GROUP_AT_MESSAGE_CREATE' if group else 'C2C_MESSAGE_CREATE'}, **options)
+
+    def test_rss_signed_commands_and_official_delivery(self):
+        self.bind()
+        self.bind('admins', 'group', 'GROUP_1')
+        add = '/rss add https://example.com/feed'
+        self.assertEqual(self.rss_event(add, 'm1', tamper=True).status_code, 401)
+        self.rss_event(add, 'denied', 'OTHER')
+        self.rss_event(add, 'denied-group', 'MEMBER_1', 'OTHER')
+        self.rss_event(add, 'denied-member', 'OTHER', 'GROUP_1')
+        self.assertFalse(self.service.worker.run_once())
+        self.assertEqual(self.rss_event(add, 'm1').get_json(), {'op': 12})
+        self.rss_event(add, 'm1')
+        self.rss_event('RSS 添加 https://example.com/feed', 'm2', 'MEMBER_1', 'GROUP_1')
+        self.assertTrue(self.service.worker.run_once())
+        self.assertTrue(self.service.worker.run_once())
+        self.assertCountEqual(self.qq.replies, ['m1', 'm2'])
+        self.assertTrue(all('已添加' in call[2] for call in self.qq.calls))
+        items = [feedparser.parse(f'<rss version="2.0"><channel><item><guid>{i}</guid><title>post{i}</title></item></channel></rss>'.encode()) for i in (1, 2, 2)]
+        with self.service.store.connect(rss=True) as db, patch.object(rss, 'fetch_feed', side_effect=items) as fetch:
+            self.assertEqual(len(subscriptions(db)), 2)
+            rss.poll(db, False, threading.Event())
+            self.assertEqual(db.execute('SELECT count(*) FROM rss.outbox').fetchone()[0], 0)
+            rss.poll(db, False, threading.Event())
+            rss.poll(db, False, threading.Event())
+            self.assertEqual(fetch.call_count, 3)
+        with patch('bot_service.MAX_QUEUE', 0):
+            self.assertEqual(self.service.store.submit_rss(), 0)
+        self.assertEqual(self.service.store.submit_rss(), 2)
+        self.assertEqual(self.service.store.submit_rss(), 0)
+        self.clock.advance()
+        self.service.worker.run_once()
+        self.service.worker.run_once()
+        self.assertCountEqual([call[:2] for call in self.qq.calls[2:]], [('user', 'USER_1'), ('group', 'GROUP_1')])
+        self.assertTrue(all('post2' in call[2] for call in self.qq.calls[2:]))
+        self.assertEqual(self.qq.replies[2:], [None, None])
+        self.rss_event('/rss remove 1', 'cross', 'MEMBER_1', 'GROUP_1')
+        with self.service.store.connect(rss=True) as db:
+            self.assertEqual(len(subscriptions(db)), 2)
+        self.rss_event('RSS 删除 1', 'delete')
+        self.clock.advance(700)
+        self.rss_event(add, 'm1')
+        with self.service.store.connect(rss=True) as db:
+            self.assertEqual([r['target'] for r in subscriptions(db)], ['admins'])
+            self.assertEqual(db.execute('SELECT count(*) FROM rss.seen').fetchone()[0], 2)
+
+    def test_rss_identity_binding_and_rebind_isolation(self):
+        self.rss_event('我的ID', 'who', 'STRANGER', 'GROUP_1')
+        self.service.worker.run_once()
+        self.assertIn('STRANGER', self.qq.calls[0][2])
+        self.assertIn('GROUP_1', self.qq.calls[0][2])
+        self.rss_event('/rss list', 'unbound')
+        self.service.worker.run_once()
+        self.assertIn('绑定', self.qq.calls[-1][2])
+        self.bind()
+        self.rss_event('/rss add https://example.com/private', 'add')
+        self.bind('owner', 'user', 'USER_2')
+        self.rss_event('/rss list', 'list', 'USER_2')
+        self.service.worker.run_once()
+        self.assertEqual(self.qq.calls[-1][1], 'USER_2')
+        self.assertIn('其他会话', self.qq.calls[-1][2])
+        self.assertNotIn('private', self.qq.calls[-1][2])
+
+    def test_rss_command_can_retry_when_reply_queue_full(self):
+        self.bind()
+        with patch('bot_service.MAX_QUEUE', 0):
+            self.assertEqual(self.rss_event('/rss add https://example.org/a', 'full').status_code, 503)
+        with self.service.store.connect(rss=True) as db:
+            self.assertEqual(subscriptions(db), [])
+        self.assertEqual(self.rss_event('/rss add https://example.org/a', 'full').status_code, 200)
+        self.service.worker.run_once()
+        self.assertIn('已添加', self.qq.calls[-1][2])
 
     def test_private_api_requires_bearer_and_health_is_public(self):
         self.assertEqual(self.client.get("/healthz").get_json(), {"ok": True})
@@ -305,6 +390,11 @@ class OfficialClientTests(unittest.TestCase):
             self.assertEqual(set(kwargs["json"]), {"content", "msg_type"})
             self.assertFalse(kwargs["allow_redirects"])
         self.assertTrue(session.calls[2][0].endswith("/v2/groups/GROUP_1/messages"))
+
+    def test_rss_command_reply_uses_inbound_message_id(self):
+        session = Session([Response(200, {'access_token': 'token', 'expires_in': 7200}), Response(200, {'id': 'ok'})])
+        OfficialClient(self.settings, self.clock, session).send('group', 'GROUP_1', '已添加', reply_to='message-1')
+        self.assertEqual(session.calls[-1][1]['json'], {'content': '已添加', 'msg_type': 0, 'msg_id': 'message-1', 'msg_seq': 1})
 
     def test_http_200_business_error_is_failure_and_401_refreshes_once(self):
         client = OfficialClient(self.settings, self.clock, Session([Response(200, {"code": 100016, "message": "bad secret"})]))

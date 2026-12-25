@@ -1,6 +1,6 @@
 # QQ 官方机器人通知服务
 
-需要无需智能体的双向通道、QQ 固定管理指令或 WebSocket 接入时，使用新的 [qq-channel 服务](../qq-channel/README.md)。本目录保留原 Webhook 通知方式；两者在插件中对应不同选项，绑定数据与凭据分别配置。
+本服务通过官方 Webhook 接收绑定和 RSS 指令，可单独订阅 RSS / Atom，不依赖 Typecho 或其他 QQ 通道。需要 WebSocket 接入或博客管理指令时使用 [qq-channel 服务](../qq-channel/README.md)；两者的绑定数据和凭据分别配置。
 
 为 Typecho Enhancement 插件提供 QQ 私聊、群聊主动通知。服务接收 QQ 官方事件回调，验证签名，用一次性口令绑定接收目标，再由持久队列向 `https://api.bot.qq.com` 发送消息。机器人凭据保存在本服务，Typecho 通过独立 API Token 提交通知。
 
@@ -123,6 +123,30 @@ curl --fail-with-body --silent --show-error \
 别名可以自定义，使用简单 ASCII 名称，例如 `owner`、`blog-group`。QQ 号和群号无法代替官方 OpenID；绑定必须经由机器人收到的官方消息事件完成。
 
 确认绑定状态后再发送通知。重新绑定同名目标需要重新创建口令；已有队列继续使用入队时的接收者快照。
+
+## RSS 订阅
+
+只需运行本服务。按上文配置官方事件回调和 `/bind` 绑定，开通主动消息权限。私聊发送 `我的ID`（或 `/id`），群内 @机器人发送 `我的ID`，取得对应的 OpenID。在 `.env` 中设置白名单，再执行 `docker compose up -d --build --force-recreate`：
+
+| 配置 | 说明 |
+| --- | --- |
+| `QQ_ALLOWED_USERS` | 可管理订阅的用户 OpenID，逗号分隔，留空禁止管理。群内使用群事件返回的成员 OpenID。 |
+| `QQ_ALLOWED_GROUPS` | 可管理订阅的群 OpenID，逗号分隔。群内还要求发送者在用户白名单内，且需 @机器人。 |
+| `CHECK_INTERVAL` | 检查间隔（秒），默认 `300`。新增订阅会唤醒首次读取。 |
+| `INCLUDE_LINKS` | 默认 `false`，更新通知只发来源和标题。文章域名完成 QQ 报备后可改为 `true`。 |
+| `RSS_FEEDS`、`BOT_TARGETS` | 可选，订阅库首次启动时按空白分隔的地址和逗号分隔的接收别名导入。使用 QQ 指令时留空。 |
+
+```text
+/rss add https://example.org/feed.xml
+/rss list
+/rss list 2
+/rss remove 3
+/rss help
+```
+
+也可发送 `RSS 添加 地址`、`RSS 列表`、`RSS 删除 编号`。每页 5 条，每个接收别名最多 100 条，服务最多 1000 条。一个会话绑定多个别名时使用按名称排序的第一个。首次成功读取仅记录已有文章；同一公网 HTTP(S) 地址每轮只抓取一次，各私聊和群聊独立去重。读取失败会在下轮重试。指令回复关联原消息，新文章进入官方主动消息队列，复用限速和重试。退订会清理本地待提交消息，已进入发送队列的消息仍可能送达。
+
+**旧独立服务迁移：** 先停止旧轮询器和目标机器人，备份两个数据卷。将旧 RSS 卷中完整的 `rss.sqlite3` 放到官方机器人 `bot-data` 卷的 `/data/` 下，确保 UID `10001` 可读写，不要覆盖已有订阅库或 `qq-bot.sqlite3`。保留原接收别名，若原来使用 WebSocket 通道，需要在本服务重新绑定相同的私聊或群聊并填写白名单。启动后用 `/rss list` 验证。原订阅编号、去重历史和待提交消息会保留，已经交给旧通道的消息应先在旧通道处理完。首次确认会话后，别名改绑到其他会话不会转移原订阅。不要同时运行旧轮询器或使用 `down -v` 删除旧数据卷。
 
 ## 接入 Typecho Enhancement
 

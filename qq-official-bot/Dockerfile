@@ -14,7 +14,7 @@ RUN python -m pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /data \
     && chown bot:bot /data
 
-COPY --chown=bot:bot app.py bot_service.py ./
+COPY --chown=bot:bot app.py bot_service.py rss.py subscriptions.py ./
 
 USER bot:bot
 VOLUME ["/data"]

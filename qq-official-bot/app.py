@@ -144,7 +144,9 @@ def create_app(config=None, client=None, clock=None, start_worker=False):
             raise ApiError("invalid_event_id")
         # QQ retries may change signature timestamps. Use event ID, or immutable raw payload.
         event_key = hashlib.sha256((("id:" + event_id).encode("utf-8")) if event_id else (b"body:" + raw)).hexdigest()
-        service.store.webhook_event(payload, event_key)
+        if service.store.webhook_event(payload, event_key):
+            service.worker.wake_event.set()
+            service.rss.wake_event.set()
         return jsonify(op=12)
 
     if start_worker:

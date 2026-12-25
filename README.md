@@ -19,7 +19,7 @@ Dockerfile
 
 ## QQ 官方机器人通知服务
 
-[qq-official-bot](qq-official-bot/README.md)：通过 QQ 官方机器人向私聊和群聊发送主动通知，提供事件验签、一次性口令绑定、持久消息队列及 Typecho Enhancement 插件接入说明。
+[qq-official-bot](qq-official-bot/README.md)：通过 QQ 官方机器人向私聊和群聊发送主动通知，提供事件验签、一次性口令绑定、持久消息队列及 Typecho Enhancement 插件接入说明。内置 [RSS / Atom 订阅](qq-official-bot/README.md#rss-订阅)，支持在 QQ 中添加、查看、退订和接收更新，无需独立 RSS 服务。
 
 ## QQ weather bot
 

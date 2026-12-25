@@ -17,6 +17,9 @@ from urllib.parse import quote
 import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from rss import RssWorker
+from subscriptions import apply_command, http_url
+
 
 ALIAS_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 OPENID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -37,6 +40,12 @@ class Settings:
     api_token: str
     data_dir: str = "/data"
     port: int = 8080
+    allowed_users: tuple = ()
+    allowed_groups: tuple = ()
+    rss_feeds: tuple = ()
+    rss_targets: tuple = ()
+    rss_interval: int = 300
+    include_links: bool = False
 
     @classmethod
     def from_env(cls, env=None):
@@ -56,7 +65,24 @@ class Settings:
             raise ValueError("BOT_PORT must be an integer") from None
         if not 1 <= port <= 65535:
             raise ValueError("BOT_PORT is outside the supported range")
-        return cls(app_id, app_secret, api_token, str(values.get("BOT_DATA_DIR", "/data")), port)
+
+        def ids(key, pattern):
+            items = tuple(dict.fromkeys(x for x in re.split(r"[\s,]+", values.get(key, "")) if x))
+            if any(not pattern.fullmatch(x) for x in items):
+                raise ValueError("Invalid " + key)
+            return items
+
+        feeds = tuple(dict.fromkeys(values.get("RSS_FEEDS", "").split()))
+        targets = ids("BOT_TARGETS", ALIAS_RE)
+        if len(targets) > 20 or (feeds and not targets) or not all(map(http_url, feeds)):
+            raise ValueError("Invalid RSS_FEEDS or BOT_TARGETS")
+        interval = int(values.get("CHECK_INTERVAL", "300"))
+        links = values.get("INCLUDE_LINKS", "false").lower()
+        if not 1 <= interval <= 86400 or links not in ("true", "false"):
+            raise ValueError("Invalid CHECK_INTERVAL or INCLUDE_LINKS")
+        return cls(app_id, app_secret, api_token, str(values.get("BOT_DATA_DIR", "/data")), port,
+                   ids("QQ_ALLOWED_USERS", OPENID_RE), ids("QQ_ALLOWED_GROUPS", OPENID_RE),
+                   feeds, targets, interval, links == "true")
 
     def signing_key(self):
         seed = self.app_secret.encode("utf-8")
@@ -150,14 +176,17 @@ class OfficialClient:
             self._token_expires = self.clock() + expires - min(60, expires * 0.1)
             return token
 
-    def send(self, kind, openid, content):
+    def send(self, kind, openid, content, reply_to=None):
         if kind not in ("user", "group") or not OPENID_RE.fullmatch(openid):
             raise DeliveryError("invalid_target")
         path = "/v2/{}/{}/messages".format("users" if kind == "user" else "groups", quote(openid, safe=""))
+        payload = {"content": content, "msg_type": 0}
+        if reply_to:
+            payload.update(msg_id=reply_to, msg_seq=1)
         for attempt in range(2):
             token = self._access_token(force=attempt == 1)
             try:
-                body = self._post(path, {"content": content, "msg_type": 0}, {"Authorization": "QQBot " + token})
+                body = self._post(path, payload, {"Authorization": "QQBot " + token})
                 data = body.get("data")
                 data = data if isinstance(data, dict) else {}
                 if any(field in source for source in (body, data) for field in ("message_audit", "audit_id")):
@@ -175,11 +204,13 @@ class OfficialClient:
 
 
 class Store:
-    def __init__(self, directory, clock=time.time):
+    def __init__(self, settings, clock=time.time):
         self.clock = clock
-        directory = Path(directory)
+        self.settings = settings
+        directory = Path(settings.data_dir)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = str(directory / "qq-bot.sqlite3")
+        self.rss_path = str(directory / "rss.sqlite3")
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript("""
@@ -201,7 +232,7 @@ class Store:
                     type TEXT NOT NULL, openid TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt REAL NOT NULL, lease_until REAL NOT NULL DEFAULT 0,
-                    claim TEXT, last_error TEXT, message_id TEXT,
+                    claim TEXT, last_error TEXT, message_id TEXT, reply_to TEXT,
                     PRIMARY KEY (notification_id, name)
                 );
                 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(status,next_attempt);
@@ -212,15 +243,20 @@ class Store:
                     event_key TEXT PRIMARY KEY, expires_at REAL NOT NULL
                 );
             """)
+            if 'reply_to' not in {r[1] for r in connection.execute('PRAGMA table_info(deliveries)')}:
+                connection.execute('ALTER TABLE deliveries ADD COLUMN reply_to TEXT')
         if os.name != "nt":
             os.chmod(self.path, 0o600)
 
     @contextmanager
-    def connect(self):
+    def connect(self, *, rss=False):
         connection = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=15000")
         try:
+            if rss:
+                connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("ATTACH DATABASE ? AS rss", (self.rss_path,))
             with connection:
                 yield connection
         finally:
@@ -254,29 +290,51 @@ class Store:
         return {"name": name, "type": kind, "code": code, "command": "/bind " + code, "expires_at": int(now + 600)}
 
     @staticmethod
-    def _bind_command(content):
-        if not isinstance(content, str) or len(content) > 4096:
-            return None
-        # QQ group events prefix the content with an @ mention token.
-        content = re.sub(r"^(?:\s*<@!?[A-Za-z0-9_-]+>\s*)+", "", content).strip()
-        match = re.fullmatch(r"/bind\s+([A-Za-z0-9_-]{20,100})", content)
-        return match.group(1) if match else None
+    def _pin_rss_targets(connection):
+        connection.execute("""INSERT OR IGNORE INTO rss.rss_owners(target,type,openid)
+            SELECT t.name,t.type,t.openid FROM targets t WHERE t.openid IS NOT NULL
+            AND EXISTS (SELECT 1 FROM rss.subscriptions s WHERE s.target=t.name)""")
+
+    def _rss_command(self, connection, kind, openid, text):
+        row = connection.execute("SELECT name FROM targets WHERE type=? AND openid=? ORDER BY name LIMIT 1",
+                                 (kind, openid)).fetchone()
+        if not row:
+            return "请先使用 /bind 口令绑定当前会话，再使用 RSS 指令。"
+        alias = row['name']
+        owner = connection.execute('SELECT type,openid FROM rss.rss_owners WHERE target=?', (alias,)).fetchone()
+        if owner and tuple(owner) != (kind, openid):
+            return "此别名的 RSS 订阅属于其他会话，请使用独立的绑定别名。"
+        result = apply_command(connection, alias, text)
+        self._pin_rss_targets(connection)
+        return result
 
     def webhook_event(self, payload, event_key):
         now = self.clock()
         data = payload.get("d")
         data = data if isinstance(data, dict) else {}
+        author = data.get("author")
+        author = author if isinstance(author, dict) else {}
         event_type = payload.get("t")
         kind = None
         openid = ""
         if event_type == "C2C_MESSAGE_CREATE":
-            author = data.get("author")
-            author = author if isinstance(author, dict) else {}
             kind, openid = "user", author.get("user_openid", "")
         elif event_type in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
             kind, openid = "group", data.get("group_openid", "")
-        code = self._bind_command(data.get("content"))
-        with self.connect() as connection:
+        content = data.get('content')
+        text = ''
+        if isinstance(content, str) and len(content) <= 4096:
+            text = re.sub(r'^(?:\s*<@!?[A-Za-z0-9_-]+>\s*)+', '', content).strip()
+        binding_command = re.fullmatch(r'/bind\s+([A-Za-z0-9_-]{20,100})', text)
+        sender = openid if kind == 'user' else author.get('member_openid') or author.get('user_openid')
+        valid = kind and isinstance(openid, str) and OPENID_RE.fullmatch(openid)
+        interactive = (valid and event_type != 'GROUP_MESSAGE_CREATE' and not author.get('bot')
+                       and isinstance(sender, str) and OPENID_RE.fullmatch(sender))
+        identity = interactive and text.lower() in ('我的id', '/id')
+        rss_command = (interactive and re.match(r'^/?rss(?:\s|$)', text, re.I)
+                       and sender in self.settings.allowed_users
+                       and (kind == 'user' or openid in self.settings.allowed_groups))
+        with self.connect(rss=bool(binding_command or rss_command)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM webhook_events WHERE expires_at <= ?", (now,))
             connection.execute("DELETE FROM bindings WHERE expires_at <= ?", (now,))
@@ -286,15 +344,35 @@ class Store:
                 # Fail closed, retaining all event IDs in the signature validity window.
                 raise ApiError("event_capacity", 503)
             connection.execute("INSERT INTO webhook_events VALUES(?,?)", (event_key, now + WEBHOOK_WINDOW * 2))
-            if code and kind and isinstance(openid, str) and OPENID_RE.fullmatch(openid):
-                digest = hashlib.sha256(code.encode()).hexdigest()
+            if binding_command and valid:
+                digest = hashlib.sha256(binding_command.group(1).encode()).hexdigest()
                 binding = connection.execute("SELECT name,type FROM bindings WHERE code_hash=? AND expires_at>?", (digest, now)).fetchone()
                 if binding and binding["type"] == kind:
                     connection.execute("UPDATE targets SET openid=?,updated_at=? WHERE name=? AND type=?", (openid, now, binding["name"], kind))
                     connection.execute("DELETE FROM bindings WHERE code_hash=?", (digest,))
-            connection.commit()
+                    self._pin_rss_targets(connection)
+            if not identity and not rss_command:
+                return
+            msg_id = data.get('id')
+            if not isinstance(msg_id, str) or not 1 <= len(msg_id) <= 512:
+                return
+            key = 'rss-reply-' + hashlib.sha256(json.dumps([kind, openid, msg_id]).encode()).hexdigest()
+            if connection.execute('SELECT 1 FROM notifications WHERE idempotency_hash=?',
+                                  (hashlib.sha256(key.encode()).hexdigest(),)).fetchone():
+                return
+            if identity:
+                result = f'用户 OpenID：{sender}' + (f'\n群 OpenID：{openid}' if kind == 'group' else '')
+            else:
+                result = self._rss_command(connection, kind, openid, text)
+            self._enqueue(connection, result, ['rss-reply'], key, reply=(kind, openid, msg_id))
+            return True
 
     def enqueue(self, message, targets, key):
+        with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            return self._enqueue(connection, message, targets, key)
+
+    def _enqueue(self, connection, message, targets, key, reply=None):
         try:
             message_bytes = len(message.encode("utf-8")) if isinstance(message, str) else 0
             key_bytes = len(key.encode("utf-8")) if isinstance(key, str) else 0
@@ -313,27 +391,52 @@ class Store:
         payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
         now = self.clock()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute("SELECT id,payload_hash FROM notifications WHERE idempotency_hash=?", (key_hash,)).fetchone()
-            if existing:
-                if existing["payload_hash"] != payload_hash:
-                    raise ApiError("idempotency_conflict", 409)
-                return existing["id"]
+        existing = connection.execute("SELECT id,payload_hash FROM notifications WHERE idempotency_hash=?", (key_hash,)).fetchone()
+        if existing:
+            if existing["payload_hash"] != payload_hash:
+                raise ApiError("idempotency_conflict", 409)
+            return existing["id"]
+        if reply:
+            bound = [(names[0], *reply)]
+        else:
             bound = []
             for name in names:
                 row = connection.execute("SELECT name,type,openid FROM targets WHERE name=?", (name,)).fetchone()
                 if not row or not row["openid"]:
                     raise ApiError("target_not_bound", 422)
-                bound.append(row)
-            active = connection.execute("SELECT COUNT(*) FROM deliveries WHERE status IN ('queued','sending')").fetchone()[0]
-            if active + len(names) > MAX_QUEUE:
-                raise ApiError("queue_capacity", 503)
-            notification_id = secrets.token_hex(16)
-            connection.execute("INSERT INTO notifications VALUES(?,?,?,?,?)", (notification_id, key_hash, payload_hash, message, now))
-            connection.executemany("INSERT INTO deliveries(notification_id,name,type,openid,next_attempt) VALUES(?,?,?,?,?)", [(notification_id, row["name"], row["type"], row["openid"], now) for row in bound])
-            connection.commit()
+                bound.append((*row, None))
+        active = connection.execute("SELECT COUNT(*) FROM deliveries WHERE status IN ('queued','sending')").fetchone()[0]
+        if active + len(names) > MAX_QUEUE:
+            raise ApiError("queue_capacity", 503)
+        notification_id = secrets.token_hex(16)
+        connection.execute("INSERT INTO notifications VALUES(?,?,?,?,?)", (notification_id, key_hash, payload_hash, message, now))
+        connection.executemany("INSERT INTO deliveries(notification_id,name,type,openid,reply_to,next_attempt) VALUES(?,?,?,?,?,?)",
+                               [(notification_id, *row, now) for row in bound])
         return notification_id
+
+    def submit_rss(self):
+        submitted = 0
+        with self.connect(rss=True) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            self._pin_rss_targets(connection)
+            rows = connection.execute('SELECT seq,payload,last_attempt FROM rss.outbox ORDER BY last_attempt,seq LIMIT 20').fetchall()
+            for row in rows:
+                payload = json.loads(row['payload'])
+                try:
+                    for alias in payload['targets']:
+                        if not connection.execute('''SELECT 1 FROM rss.rss_owners o JOIN targets t
+                                ON o.target=t.name AND o.type=t.type AND o.openid=t.openid WHERE o.target=?''',
+                                                  (alias,)).fetchone():
+                            raise ApiError('rss_target_unbound')
+                    self._enqueue(connection, payload['message'], payload['targets'], payload['idempotency_key'])
+                except ApiError as error:
+                    connection.execute('UPDATE rss.outbox SET last_attempt=? WHERE seq=?', (self.clock(), row['seq']))
+                    if not row['last_attempt']:
+                        LOGGER.warning('RSS entry %s deferred: %s', row['seq'], error.code)
+                    continue
+                connection.execute('DELETE FROM rss.outbox WHERE seq=?', (row['seq'],))
+                submitted += 1
+        return submitted
 
     def notification(self, notification_id):
         with self.connect() as connection:
@@ -371,7 +474,7 @@ class Store:
             connection.execute("DELETE FROM throttle WHERE next_allowed < ?", (now - 86400,))
             candidates = connection.execute("""SELECT d.*,n.message FROM deliveries d
                 JOIN notifications n ON n.id=d.notification_id
-                WHERE d.status='queued' AND d.next_attempt<=? ORDER BY d.next_attempt,n.created_at LIMIT ?""", (now, MAX_QUEUE)).fetchall()
+                WHERE d.status='queued' AND d.next_attempt<=? ORDER BY d.reply_to IS NULL,d.next_attempt,n.created_at LIMIT ?""", (now, MAX_QUEUE)).fetchall()
             row = None
             target_key = None
             for candidate in candidates:
@@ -426,7 +529,8 @@ class Worker:
         if not job:
             return False
         try:
-            response = self.client.send(job["type"], job["openid"], job["message"])
+            options = {"reply_to": job["reply_to"]} if job["reply_to"] else {}
+            response = self.client.send(job["type"], job["openid"], job["message"], **options)
             message_id = response.get("id") if isinstance(response, dict) else None
             if not isinstance(message_id, str) or len(message_id) > 256:
                 message_id = None
@@ -469,12 +573,17 @@ class BotService:
     def __init__(self, settings, client=None, clock=None):
         self.settings = settings
         self.clock = clock or time.time
-        self.store = Store(settings.data_dir, self.clock)
+        self.store = Store(settings, self.clock)
         self.client = client or OfficialClient(settings, self.clock)
         self.worker = Worker(self.store, self.client)
+        self.rss = RssWorker(settings, self.store, self.worker)
+        with self.store.connect(rss=True) as connection:
+            self.store._pin_rss_targets(connection)
 
     def start(self):
         self.worker.start()
+        self.rss.start()
 
     def stop(self):
+        self.rss.stop()
         self.worker.stop()
