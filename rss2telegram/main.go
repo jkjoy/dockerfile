@@ -13,11 +13,43 @@ import (
 )
 
 type message struct {
+	ID   int64 `json:"message_id"`
 	Chat struct {
 		ID   int64
 		Type string
 	}
 	Text string
+}
+
+type update struct {
+	ID       int64 `json:"update_id"`
+	Message  message
+	Callback *struct {
+		ID      string
+		From    struct{ ID int64 }
+		Message message
+		Data    string
+	} `json:"callback_query"`
+}
+
+func (b *bot) handle(u update) reply {
+	m := u.Message
+	if q := u.Callback; q != nil {
+		m = q.Message
+		if q.ID == "" || m.ID <= 0 || q.From.ID != m.Chat.ID {
+			return reply{}
+		}
+	}
+	if m.Chat.Type != "private" || m.Chat.ID <= 0 || !b.canUse(m.Chat.ID) {
+		return reply{}
+	}
+	if q := u.Callback; q != nil {
+		return b.callback(m.Chat.ID, q.Data)
+	}
+	if m.Text == "" {
+		return reply{}
+	}
+	return b.command(m.Chat.ID, m.Text)
 }
 
 type response struct {
@@ -52,22 +84,44 @@ func (api telegram) call(method string, args any) response {
 	return r
 }
 
-func (api telegram) send(chat int64, text string) response {
-	return api.call("sendMessage", map[string]any{
-		"chat_id": chat, "text": text, "link_preview_options": map[string]bool{"is_disabled": true},
-	})
+func (api telegram) send(chat, editID int64, out reply) response {
+	args := map[string]any{
+		"chat_id": chat, "text": out.text, "link_preview_options": map[string]bool{"is_disabled": true},
+	}
+	if len(out.keyboard) > 0 {
+		args["reply_markup"] = map[string]any{"inline_keyboard": out.keyboard}
+	}
+	if editID != 0 {
+		args["message_id"] = editID
+		return api.call("editMessageText", args)
+	}
+	return api.call("sendMessage", args)
 }
 
-func (api telegram) listen(in chan<- message, replies <-chan string) {
+func (api telegram) respond(u update, out reply) {
+	chat, editID := u.Message.Chat.ID, int64(0)
+	if q := u.Callback; q != nil {
+		// Acknowledge even ignored buttons so Telegram stops the loading indicator.
+		if r := api.call("answerCallbackQuery", map[string]string{"callback_query_id": q.ID}); !r.OK {
+			log.Printf("Telegram answerCallbackQuery failed (code %d)", r.Code)
+		}
+		chat, editID = q.Message.Chat.ID, q.Message.ID
+	}
+	if out.text != "" {
+		if r := api.send(chat, editID, out); !r.OK {
+			log.Printf("Telegram reply failed (code %d)", r.Code)
+		}
+	}
+}
+
+func (api telegram) listen(in chan<- update, replies <-chan reply) {
+	go api.registerCommands()
 	var offset int64
 	for {
 		r := api.call("getUpdates", map[string]any{
-			"offset": offset, "timeout": 45, "limit": 20, "allowed_updates": []string{"message"},
+			"offset": offset, "timeout": 45, "limit": 20, "allowed_updates": []string{"message", "callback_query"},
 		})
-		var updates []struct {
-			ID      int64 `json:"update_id"`
-			Message message
-		}
+		var updates []update
 		if !r.OK || json.Unmarshal(r.Result, &updates) != nil {
 			log.Printf("Telegram getUpdates failed (code %d), retrying", r.Code)
 			time.Sleep(time.Duration(max(10, r.Parameters.Retry)) * time.Second)
@@ -75,16 +129,8 @@ func (api telegram) listen(in chan<- message, replies <-chan string) {
 		}
 		for _, u := range updates {
 			offset = u.ID + 1
-			m := u.Message
-			if m.Chat.Type != "private" || m.Chat.ID <= 0 || m.Text == "" {
-				continue
-			}
-			in <- m
-			if text := <-replies; text != "" {
-				if r := api.send(m.Chat.ID, text); !r.OK {
-					log.Printf("Telegram reply failed (code %d)", r.Code)
-				}
-			}
+			in <- u
+			api.respond(u, <-replies)
 		}
 	}
 }
@@ -125,7 +171,7 @@ func (b *bot) delivered(d delivery) {
 }
 
 func (b *bot) run(api telegram, interval time.Duration) {
-	in, replies := make(chan message), make(chan string)
+	in, replies := make(chan update), make(chan reply)
 	go api.listen(in, replies)
 	checked, sent := make(chan check), make(chan delivery)
 	checking, sending := 0, false
@@ -157,7 +203,7 @@ func (b *bot) run(api telegram, interval time.Duration) {
 				sending = true
 				index := cursor - (f.Total - len(f.Pending))
 				go func(text string) {
-					sent <- delivery{f, chat, cursor, api.send(chat, text)}
+					sent <- delivery{f, chat, cursor, api.send(chat, 0, reply{text: text})}
 				}(f.Pending[index])
 			}
 			if !active || f.checking || checking >= 2 {
@@ -177,12 +223,8 @@ func (b *bot) run(api telegram, interval time.Duration) {
 			}(f.URL, f.ETag, f.Modified)
 		}
 		select {
-		case m := <-in:
-			if b.canUse(m.Chat.ID) {
-				replies <- b.command(m.Chat.ID, m.Text)
-			} else {
-				replies <- ""
-			}
+		case u := <-in:
+			replies <- b.handle(u)
 		case c := <-checked:
 			checking--
 			f := c.f

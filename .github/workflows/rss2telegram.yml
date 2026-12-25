@@ -29,6 +29,7 @@ jobs:
       - name: Check Go source and Compose configuration
         working-directory: rss2telegram
         run: |
+          go test ./...
           go vet ./...
           TELEGRAM_BOT_TOKEN=check-only docker compose config --quiet
           echo "COMMIT_ID=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
