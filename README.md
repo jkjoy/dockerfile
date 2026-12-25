@@ -199,11 +199,13 @@ docker run -d \
 
 ## Pleroma on cloud
 
-```
+```bash
 docker run -d \
   --name=pleroma \
   -e INSTANCE_NAME=Pleroma \
   -e DOMAIN=miantiao.me \
+  -e ADMIN_EMAIL=admin@miantiao.me \
+  -e NOTIFY_EMAIL=noreply@miantiao.me \
   -e DB_HOST=pleroma.aivencloud.com \
   -e DB_PORT=28404 \
   -e DB_NAME=pleroma \
@@ -212,13 +214,16 @@ docker run -d \
   -p 4000:4000 \
   jkjoy/pleroma-on-cloud
 ```
-### 开始部署此项目
 
-**注意修改环境变量** 为你自己的域名和数据库地址
+### 配置环境变量
+
+部署前，请将示例中的实例名称、域名、邮箱和数据库连接信息替换为自己的配置。
 
 ```env
-INSTANCE_NAME=Pleroma # 实例英文名称
+INSTANCE_NAME=Pleroma # 实例名称
 DOMAIN=miantiao.me # 实例域名
+ADMIN_EMAIL=admin@miantiao.me # 实例管理员联系邮箱
+NOTIFY_EMAIL=noreply@miantiao.me # 通知邮件的发件人邮箱
 DB_HOST=pleroma.aivencloud.com # 数据库主机地址
 DB_PORT=28404 # 数据库端口
 DB_NAME=pleroma # 数据库名称
@@ -226,11 +231,27 @@ DB_USER=avnadmin # 数据库用户名
 DB_PASS=AVNS_password # 数据库密码
 ```
 
-### 使用云平台的 Console/Shell 功能
+两个邮箱可以使用同一地址。Pleroma 优先使用 `NOTIFY_EMAIL` 作为发件人，未设置时使用 `ADMIN_EMAIL`。如果两者都未设置，创建账号时可能会在生成注册邮件的步骤报错。
 
-注册你的管理员账号（Zeabur 不支持此功能建议本地/其他平台部署创建账号后再部署到 Zeabur）
+### 创建管理员账号
+
+在云平台的 Console/Shell 中进入 Pleroma 容器，将 `fakeadmin` 和 `admin@miantiao.me` 替换为你的用户名和邮箱。如果平台不提供 Shell，可在本地或其他平台使用相同的实例域名和数据库创建账号。
+
 ```bash
-./bin/pleroma_ctl user new fakeadmin admin@test.net --admin
+./bin/pleroma_ctl user new fakeadmin admin@miantiao.me --admin
+```
+
+打开终端输出的密码重置链接，设置登录密码，无需等待邮件。
+
+#### 创建账号时提示 `Unexpected tuple format`
+
+如果报错包含 `{"实例名称", nil}` 和 `Swoosh.Email.from/2`，请补齐上述邮箱环境变量，并重新部署容器使配置生效。
+
+如果日志显示 `INSERT INTO "users"` 已成功，账号已写入数据库，无需再次执行 `user new`。将以下命令中的 `fakeadmin` 替换为刚创建的用户名，在容器中补设管理员权限并生成密码重置链接。
+
+```bash
+./bin/pleroma_ctl user set fakeadmin --admin
+./bin/pleroma_ctl user reset_password fakeadmin
 ```
 
 ### 云平台绑定域名
