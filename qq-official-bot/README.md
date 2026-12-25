@@ -1,6 +1,6 @@
 # QQ 官方机器人通知服务
 
-本服务通过官方 Webhook 接收绑定和 RSS 指令，可单独订阅 RSS / Atom，不依赖 Typecho 或其他 QQ 通道。需要 WebSocket 接入或博客管理指令时使用 [qq-channel 服务](../qq-channel/README.md)；两者的绑定数据和凭据分别配置。
+本服务通过官方 Webhook 接收绑定和 RSS 指令，可单独订阅 RSS / Atom，不依赖 Typecho 或其他 QQ 通道。通过 WebSocket 查询 IP 和生成二维码请使用 [qq-channel 工具机器人](../qq-channel/README.md)。
 
 为 Typecho Enhancement 插件提供 QQ 私聊、群聊主动通知。服务接收 QQ 官方事件回调，验证签名，用一次性口令绑定接收目标，再由持久队列向 `https://api.bot.qq.com` 发送消息。机器人凭据保存在本服务，Typecho 通过独立 API Token 提交通知。
 
@@ -160,7 +160,7 @@ curl --fail-with-body --silent --show-error \
 | `qq_official_targets` | 每行一个已绑定别名，例如 `owner` 和 `blog-group` |
 | `qq_official_include_links` | 根据 QQ 平台的消息 URL 报备结果选择是否携带网站链接 |
 
-继续使用插件已有的评论通知、友链通知开关。官方模式将通知提交给本服务的持久队列，由后台发送。Enhancement 1.5.2 起仅保留本官方 Webhook 服务和独立 `qq-channel` 服务，已移除 OpenClaw / Hermes 复用模式及旧 go-cqhttp 推送方式；旧模式用户需重新选择并配置受支持通道。使用本服务时选择「官方 QQ Bot 服务（Webhook）」。**AppSecret 只填写在 Bot 服务中**。
+继续使用插件已有的评论通知、友链通知开关。官方模式将通知提交给本服务的持久队列，由后台发送。使用本服务时选择「官方 QQ Bot 服务（Webhook）」。**AppSecret 只填写在 Bot 服务中**。
 
 先通过插件的测试通知确认目标和权限，再开启所需通知类型。
 

@@ -13,9 +13,9 @@ Dockerfile
 
 [simple-php-blog](simple-php-blog/README.md)：Alpine + PHP 8.4 CLI + SQLite，支持 amd64、arm64，包含安装与持久化验证。镜像为 `jkjoy/simple-php-blog:latest`。
 
-## 独立 QQ 双向通道
+## QQ 工具机器人
 
-[qq-channel](qq-channel/README.md)：使用腾讯 Node.js SDK，通过 WebSocket 提供 QQ 私聊、群聊通知及固定博客管理指令。无需模型或公网事件回调地址；支持持久队列、目标绑定、白名单、签名回调和 Typecho Enhancement 1.5.0+。
+[qq-channel](qq-channel/README.md)：通过 QQ 官方 WebSocket 接收私聊和群内 @ 消息。发送 `IP 8.8.8.8` 查询离线归属地，或发送 `二维码 你好` 生成图片；支持 IPv6、SVG 文件和自定义尺寸、颜色，无需额外服务。
 
 ## QQ 官方机器人通知服务
 

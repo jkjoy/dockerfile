@@ -207,7 +207,7 @@ const apiDocsHTML = `<!doctype html>
 
     .quick-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
       margin-top: 22px;
     }
@@ -404,7 +404,6 @@ const apiDocsHTML = `<!doctype html>
       }
       .main { padding: 24px 18px 54px; }
       .topbar { align-items: stretch; flex-direction: column; }
-      .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .two-col { grid-template-columns: 1fr; }
       .permission { width: 100%; margin-left: 66px; }
     }
@@ -423,7 +422,7 @@ const apiDocsHTML = `<!doctype html>
     <aside class="sidebar" aria-label="文档目录">
       <div class="brand">
         <strong>Gomail Suite</strong>
-        <span>Mail + IP + QR Code API</span>
+        <span>SMTP Mail API</span>
       </div>
       <nav class="nav">
         <div class="nav-title">Start</div>
@@ -434,11 +433,8 @@ const apiDocsHTML = `<!doctype html>
         <div class="nav-title">Admin API</div>
         <a href="#admin-smtp">SMTP 配置</a>
         <a href="#admin-keys">API Key 管理</a>
-        <a href="#admin-tools">后台工具接口</a>
         <div class="nav-title">Business API</div>
         <a href="#mail-send">发送邮件</a>
-        <a href="#ip-lookup">IP 查询</a>
-        <a href="#qrcode">二维码生成</a>
       </nav>
     </aside>
 
@@ -453,12 +449,10 @@ const apiDocsHTML = `<!doctype html>
 
       <header class="hero" id="overview">
         <h1>Gomail Suite API 调用文档</h1>
-        <p class="lead">这个服务把 SMTP 发信、IP 归属地查询、二维码生成整合到同一个 HTTP API。后台接口使用管理员令牌，业务接口使用带权限的 API Key。</p>
+        <p class="lead">通过 HTTP API 使用 SMTP 发送邮件。后台接口使用管理员令牌，发信接口使用具有 send:mail 权限的 API Key。</p>
         <div class="quick-grid">
           <div class="metric"><strong>SMTP</strong><span>配置、测试、发信</span></div>
           <div class="metric"><strong>API Keys</strong><span>哈希存储，只返回一次明文</span></div>
-          <div class="metric"><strong>IP Lookup</strong><span>MaxMind + QQWry</span></div>
-          <div class="metric"><strong>QR Code</strong><span>PNG / SVG 输出</span></div>
         </div>
       </header>
 
@@ -473,7 +467,7 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
           </div>
           <div>
             <h3>业务调用接口</h3>
-            <p>用于发信、IP 查询、二维码生成。必须使用创建 API Key 时返回的明文 Key：</p>
+            <p>发送邮件时使用创建 API Key 时返回的明文 Key：</p>
             <div class="codebox"><button class="copy" type="button">复制</button><pre>Authorization: Bearer &lt;API_KEY&gt;</pre></div>
           </div>
         </div>
@@ -494,9 +488,6 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
               <tr><td>POST</td><td><code>/api/admin/api-keys</code></td><td>ADMIN_TOKEN</td><td>创建 API Key</td></tr>
               <tr><td>DELETE</td><td><code>/api/admin/api-keys/{id}</code></td><td>ADMIN_TOKEN</td><td>撤销 API Key</td></tr>
               <tr><td>POST</td><td><code>/api/v1/mail/send</code></td><td>send:mail</td><td>发送邮件</td></tr>
-              <tr><td>GET</td><td><code>/api/v1/ip/{ip}</code></td><td>lookup:ip</td><td>查询指定 IP</td></tr>
-              <tr><td>GET</td><td><code>/api/v1/ip/me</code></td><td>lookup:ip</td><td>查询调用方 IP</td></tr>
-              <tr><td>GET / POST</td><td><code>/api/v1/qrcode</code></td><td>generate:qrcode</td><td>生成 PNG 或 SVG 二维码</td></tr>
             </tbody>
           </table>
         </div>
@@ -519,7 +510,7 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
           <table>
             <thead><tr><th>状态码</th><th>场景</th></tr></thead>
             <tbody>
-              <tr><td>400</td><td>参数格式错误，例如邮箱地址、IP、二维码颜色不合法</td></tr>
+              <tr><td>400</td><td>参数格式错误，例如邮箱地址不合法</td></tr>
               <tr><td>401</td><td>缺少或错误的管理员令牌 / API Key</td></tr>
               <tr><td>403</td><td>API Key 缺少接口所需权限</td></tr>
               <tr><td>404</td><td>SMTP 未配置或撤销的 Key 不存在</td></tr>
@@ -591,8 +582,6 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
             <thead><tr><th>权限</th><th>可调用接口</th></tr></thead>
             <tbody>
               <tr><td><code>send:mail</code></td><td><code>POST /api/v1/mail/send</code></td></tr>
-              <tr><td><code>lookup:ip</code></td><td><code>GET /api/v1/ip/{ip}</code>、<code>GET /api/v1/ip/me</code></td></tr>
-              <tr><td><code>generate:qrcode</code></td><td><code>GET /api/v1/qrcode</code>、<code>POST /api/v1/qrcode</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -605,7 +594,7 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
   -H "Content-Type: application/json" \
   -d '{
     "name": "production-app",
-    "permissions": ["send:mail", "lookup:ip", "generate:qrcode"],
+    "permissions": ["send:mail"],
     "expires_at": "2026-12-31T00:00:00Z"
   }'</pre></div>
           <div class="codebox"><button class="copy" type="button">复制</button><pre>{
@@ -613,7 +602,7 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
     "id": 1,
     "name": "production-app",
     "prefix": "gm_xxxxxxxx",
-    "permissions": ["send:mail", "lookup:ip", "generate:qrcode"],
+    "permissions": ["send:mail"],
     "created_at": "2026-05-30T00:00:00Z",
     "expires_at": "2026-12-31T00:00:00Z"
   },
@@ -631,18 +620,6 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
           <p>撤销一个仍处于 active 状态的 API Key。</p>
           <div class="codebox"><button class="copy" type="button">复制</button><pre>curl -X DELETE "{{BASE_URL}}/api/admin/api-keys/1" \
   -H "Authorization: Bearer &lt;ADMIN_TOKEN&gt;"</pre></div>
-        </div>
-      </section>
-
-      <section id="admin-tools">
-        <h2>后台工具接口</h2>
-        <p>这些接口使用管理员令牌，方便后台或脚本直接测试 IP 查询和二维码生成。</p>
-        <div class="endpoint">
-          <div class="route"><span class="method">GET</span><span class="path">/api/admin/ip/lookup?ip=8.8.8.8</span><span class="permission">ADMIN_TOKEN</span></div>
-        </div>
-        <div class="endpoint">
-          <div class="route"><span class="method">GET</span><span class="path">/api/admin/qrcode?content=Hello&amp;size=512&amp;format=png</span><span class="permission">ADMIN_TOKEN</span></div>
-          <p>响应是图片二进制，<code>Content-Type</code> 为 <code>image/png</code> 或 <code>image/svg+xml</code>。</p>
         </div>
       </section>
 
@@ -684,70 +661,8 @@ X-Admin-Token: &lt;ADMIN_TOKEN&gt;</pre></div>
         </div>
       </section>
 
-      <section id="ip-lookup">
-        <h2>业务接口：IP 查询</h2>
-        <div class="endpoint">
-          <div class="route"><span class="method">GET</span><span class="path">/api/v1/ip/{ip}</span><span class="permission">lookup:ip</span></div>
-          <div class="route"><span class="method">GET</span><span class="path">/api/v1/ip?ip={ip}</span><span class="permission">lookup:ip</span></div>
-          <p>查询指定 IP 的国家、省份、城市、ISP、经纬度和数据源。</p>
-          <div class="codebox"><button class="copy" type="button">复制</button><pre>curl "{{BASE_URL}}/api/v1/ip/8.8.8.8" \
-  -H "Authorization: Bearer &lt;API_KEY&gt;"</pre></div>
-          <div class="codebox"><button class="copy" type="button">复制</button><pre>{
-  "ip": "8.8.8.8",
-  "country": "美国",
-  "country_code": "US",
-  "province": "",
-  "region": "",
-  "city": "",
-  "isp": "谷歌",
-  "latitude": 37.751,
-  "longitude": -97.822,
-  "source": "MaxMind"
-}</pre></div>
-        </div>
-        <div class="endpoint">
-          <div class="route"><span class="method">GET</span><span class="path">/api/v1/ip/me</span><span class="permission">lookup:ip</span></div>
-          <p>按 <code>CF-Connecting-IP</code>、<code>X-Real-IP</code>、<code>X-Forwarded-For</code>、连接地址的顺序识别调用方 IP。</p>
-        </div>
-      </section>
-
-      <section id="qrcode">
-        <h2>业务接口：二维码生成</h2>
-        <div class="endpoint">
-          <div class="route"><span class="method">GET</span><span class="path">/api/v1/qrcode</span><span class="permission">generate:qrcode</span></div>
-          <div class="route"><span class="method post">POST</span><span class="path">/api/v1/qrcode</span><span class="permission">generate:qrcode</span></div>
-          <p>返回二维码图片二进制。GET 使用 query 参数；POST 可以提交 JSON 或表单。</p>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>参数</th><th>默认值</th><th>说明</th></tr></thead>
-              <tbody>
-                <tr><td><code>content</code></td><td>无</td><td>二维码内容，必填，最大 4096 字节</td></tr>
-                <tr><td><code>size</code></td><td>256</td><td>图片尺寸，范围 64 到 2048</td></tr>
-                <tr><td><code>format</code></td><td>png</td><td><code>png</code> 或 <code>svg</code></td></tr>
-                <tr><td><code>fg_color</code></td><td>#000000</td><td>前景色，6 位十六进制颜色</td></tr>
-                <tr><td><code>bg_color</code></td><td>#FFFFFF</td><td>背景色，6 位十六进制颜色</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="codebox"><button class="copy" type="button">复制</button><pre>curl "{{BASE_URL}}/api/v1/qrcode?content=https%3A%2F%2Fexample.com&amp;size=512&amp;format=png" \
-  -H "Authorization: Bearer &lt;API_KEY&gt;" \
-  -o qrcode.png</pre></div>
-          <div class="codebox"><button class="copy" type="button">复制</button><pre>curl -X POST "{{BASE_URL}}/api/v1/qrcode" \
-  -H "Authorization: Bearer &lt;API_KEY&gt;" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "content": "https://example.com",
-    "size": 512,
-    "format": "svg",
-    "fg_color": "#111827",
-    "bg_color": "#FFFFFF"
-  }' \
-  -o qrcode.svg</pre></div>
-        </div>
-      </section>
-
       <footer>
-        <p>后台页面：<a href="/admin">/admin</a>。后台工具页提供 SMTP 测试、API Key 管理、IP 查询和二维码预览。</p>
+        <p>后台页面：<a href="/admin">/admin</a>。可配置和测试 SMTP、管理 API Key、查看发信日志。</p>
       </footer>
     </main>
   </div>

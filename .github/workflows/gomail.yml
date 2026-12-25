@@ -7,7 +7,6 @@ on:
       - main
     paths:
       - 'gomail/**'
-      - 'ip/data/**'
       - '.github/workflows/gomail.yml'
 
 concurrency:
@@ -60,7 +59,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           push: true
-          context: .
+          context: ./gomail
           file: gomail/Dockerfile
           platforms: |
             linux/amd64

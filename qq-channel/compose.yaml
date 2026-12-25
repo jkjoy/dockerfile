@@ -1,6 +1,7 @@
 services:
   qq-channel:
     image: jkjoy/qq-channel:latest
+    build: .
     restart: unless-stopped
     init: true
     env_file:

@@ -1,6 +1,6 @@
 # Gomail Suite
 
-Go + SQLite 实现的 SMTP 发信、IP 归属地查询、二维码生成一体化 API 服务。后台接口用于配置 SMTP、管理 API Key、查看发信日志，并提供 IP/QR 工具页；业务接口统一使用带权限的 API Key。
+Go + SQLite 实现的 SMTP 发信 API 服务。通过后台配置和测试 SMTP、管理 API Key、查看发信日志。
 
 ## 启动
 
@@ -13,10 +13,10 @@ $env:DB_PATH="gomail.db"
 go run .
 ```
 
-Docker 构建需要在仓库根目录执行，因为镜像会复制 `ip/data` 到 `/app/data`：
+在 `gomail` 目录独立构建和运行：
 
 ```bash
-docker build -f gomail/Dockerfile -t gomail-suite .
+docker build -t gomail-suite .
 docker run -d \
   --name gomail-suite \
   -p 8080:8080 \
@@ -35,9 +35,6 @@ docker run -d \
 - `GOADMIN_PASSWORD`：GoAdmin 后台初始管理员密码，默认 `admin`，只在首次初始化后台用户时使用。
 - `ADDR`：监听地址，默认 `:8080`。
 - `DB_PATH`：SQLite 文件路径，默认 `gomail.db`。
-- `CITY_DB_PATH`：MaxMind City 数据库路径；未设置时依次查找 `./data/GeoLite2-City.mmdb`、`../ip/data/GeoLite2-City.mmdb`、`./ip/data/GeoLite2-City.mmdb`。
-- `ASN_DB_PATH`：MaxMind ASN 数据库路径，可选。
-- `QQWRY_PATH`：纯真 IP 库路径，可选。
 
 后台地址：
 
@@ -46,8 +43,6 @@ docker run -d \
 - SMTP 配置与测试：`/admin/tools/smtp`
 - API Key 管理：`/admin/tools/api-keys`
 - 发信日志：`/admin/info/email_logs`
-- IP 查询工具：`/admin/tools/ip`
-- 二维码工具：`/admin/tools/qrcode`
 
 ## 权限设计
 
@@ -55,7 +50,7 @@ docker run -d \
 - GoAdmin 后台：使用 GoAdmin 登录账号密码，和 `ADMIN_TOKEN` 分开。
 - 业务接口：`Authorization: Bearer <API_KEY>`。
 - API Key 只保存 SHA-256 哈希，创建时只返回一次明文。
-- 当前支持权限：`send:mail`、`lookup:ip`、`generate:qrcode`。
+- 仅支持 `send:mail` 权限。升级后原有发信权限保留，原先没有发信权限的密钥不会获得该权限。
 - 创建 API Key 时如果不传 `permissions`，默认只授予 `send:mail`。
 - SMTP 密码不会在查询接口返回，只返回 `password_set`。
 - GoAdmin 后台中的 API Key 表为只读；创建和撤销 Key 仍通过后台管理 API，避免在后台表单里直接写入无效哈希或泄露明文。
@@ -70,12 +65,7 @@ docker run -d \
 | `/api/admin/test-email` | POST | `ADMIN_TOKEN` | 发送测试邮件 |
 | `/api/admin/api-keys` | GET/POST | `ADMIN_TOKEN` | API Key 管理 |
 | `/api/admin/api-keys/{id}` | DELETE | `ADMIN_TOKEN` | 撤销 API Key |
-| `/api/admin/ip/lookup?ip=8.8.8.8` | GET | `ADMIN_TOKEN` | 后台 IP 查询接口 |
-| `/api/admin/qrcode` | GET/POST | `ADMIN_TOKEN` | 后台二维码生成接口 |
 | `/api/v1/mail/send` | POST | `send:mail` | 发信 |
-| `/api/v1/ip/{ip}` | GET | `lookup:ip` | 查询指定 IP |
-| `/api/v1/ip/me` | GET | `lookup:ip` | 查询调用方 IP |
-| `/api/v1/qrcode` | GET/POST | `generate:qrcode` | 生成二维码图片 |
 
 ## 后台接口
 
@@ -117,7 +107,7 @@ docker run -d \
 ```json
 {
   "name": "production-app",
-  "permissions": ["send:mail", "lookup:ip", "generate:qrcode"],
+  "permissions": ["send:mail"],
   "expires_at": "2026-12-31T00:00:00Z"
 }
 ```
@@ -175,46 +165,4 @@ curl.exe -X POST http://localhost:8080/api/v1/mail/send `
   -H "Authorization: Bearer gm_xxx" `
   -H "Content-Type: application/json" `
   -d '{"to":["to@example.com"],"subject":"Hello","text":"Hi"}'
-```
-
-## IP 查询接口
-
-`GET /api/v1/ip/{ip}` 或 `GET /api/v1/ip?ip={ip}`
-
-```powershell
-curl.exe http://localhost:8080/api/v1/ip/8.8.8.8 `
-  -H "Authorization: Bearer gm_xxx"
-```
-
-响应示例：
-
-```json
-{
-  "ip": "8.8.8.8",
-  "country": "美国",
-  "country_code": "US",
-  "city": "山景城",
-  "isp": "Google LLC",
-  "latitude": 37.4056,
-  "longitude": -122.0775,
-  "source": "MaxMind"
-}
-```
-
-## 二维码接口
-
-`GET /api/v1/qrcode?content=Hello&size=512&format=png`
-
-参数：
-
-- `content`：二维码内容，必填。
-- `size`：图片尺寸，默认 `256`，范围 `64` 到 `2048`。
-- `format`：`png` 或 `svg`，默认 `png`。
-- `fg_color`：前景色，默认 `#000000`。
-- `bg_color`：背景色，默认 `#FFFFFF`。
-
-```powershell
-curl.exe "http://localhost:8080/api/v1/qrcode?content=https://example.com&size=512&format=png" `
-  -H "Authorization: Bearer gm_xxx" `
-  -o qrcode.png
 ```

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -210,22 +209,40 @@ func TestCreateAPIKeyCanAuthorizeSendPermission(t *testing.T) {
 	}
 }
 
-func TestAdminQRCodeGeneratesPNG(t *testing.T) {
+func TestMailOnlyRoutesAndPermissions(t *testing.T) {
+	routes := newTestApp(t).routes()
+	for _, path := range []string{"/api/admin/ip/lookup", "/api/admin/qrcode", "/api/v1/ip", "/api/v1/ip/me", "/api/v1/ip/8.8.8.8", "/api/v1/qrcode"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			res := httptest.NewRecorder()
+			routes.ServeHTTP(res, httptest.NewRequest(method, path, nil))
+			if res.Code != http.StatusNotFound {
+				t.Fatalf("%s %s: got %d, want 404", method, path, res.Code)
+			}
+		}
+	}
+	for _, permission := range []string{"lookup:ip", "generate:qrcode", "unknown"} {
+		if validatePermissions([]string{permission}) == nil {
+			t.Fatalf("unexpectedly accepted permission %q", permission)
+		}
+	}
+}
+
+func TestMigratePreservesOnlyExistingMailAccess(t *testing.T) {
 	a := newTestApp(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/admin/qrcode?content=hello&size=128&format=png", nil)
-	req.Header.Set("Authorization", "Bearer test-admin")
-	res := httptest.NewRecorder()
-
-	a.routes().ServeHTTP(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	_, err := a.db.Exec(`INSERT INTO api_keys (name, key_hash, key_prefix, permissions, created_at) VALUES
+		('mixed', 'hash1', 'one', '["lookup:ip","send:mail","generate:qrcode"]', '2026-01-01'),
+		('tools', 'hash2', 'two', '["lookup:ip"]', '2026-01-01')`)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := res.Header().Get("Content-Type"); got != "image/png" {
-		t.Fatalf("content-type = %q, want image/png", got)
+	if err := migrate(context.Background(), a.db); err != nil {
+		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(res.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
-		t.Fatalf("response does not look like a PNG")
+	for name, want := range map[string]string{"mixed": `["send:mail"]`, "tools": `[]`} {
+		var got string
+		if err := a.db.QueryRow(`SELECT permissions FROM api_keys WHERE name = ?`, name).Scan(&got); err != nil || got != want {
+			t.Fatalf("key %s: permissions = %q, want %q, err = %v", name, got, want, err)
+		}
 	}
 }
 
@@ -248,35 +265,11 @@ func TestHomePageDocumentsAPIs(t *testing.T) {
 		"Gomail Suite API 调用文档",
 		"http://docs.example.test",
 		"POST /api/v1/mail/send",
-		"GET /api/v1/ip/{ip}",
-		"GET /api/v1/qrcode",
 		"Authorization: Bearer",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("home page missing %q", want)
 		}
-	}
-}
-
-func TestIPLookupUnavailableWhenNotConfigured(t *testing.T) {
-	a := newTestApp(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/admin/ip/lookup?ip=8.8.8.8", nil)
-	req.Header.Set("Authorization", "Bearer test-admin")
-	res := httptest.NewRecorder()
-
-	a.routes().ServeHTTP(res, req)
-	if res.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want %d, body = %s", res.Code, http.StatusServiceUnavailable, res.Body.String())
-	}
-}
-
-func TestUtilityPermissionsAreSupported(t *testing.T) {
-	if err := validatePermissions([]string{sendMailPerm, ipLookupPerm, qrcodeGeneratePerm}); err != nil {
-		t.Fatalf("validatePermissions() error = %v", err)
-	}
-	if err := validatePermissions([]string{"unknown"}); err == nil {
-		t.Fatal("validatePermissions() expected unsupported permission error")
 	}
 }
 
@@ -307,14 +300,6 @@ func TestMigrateGoAdminSeedsAdminAndMenus(t *testing.T) {
 		t.Fatalf("menu count = %d, want 1", menuCount)
 	}
 
-	var toolMenuCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM goadmin_menu WHERE title IN ('IP Lookup', 'QR Code')`).Scan(&toolMenuCount); err != nil {
-		t.Fatalf("query tool menu count: %v", err)
-	}
-	if toolMenuCount != 2 {
-		t.Fatalf("tool menu count = %d, want 2", toolMenuCount)
-	}
-
 	var smtpURI string
 	if err := db.QueryRow(`SELECT uri FROM goadmin_menu WHERE id = 101`).Scan(&smtpURI); err != nil {
 		t.Fatalf("query smtp menu uri: %v", err)
@@ -331,11 +316,21 @@ func TestMigrateGoAdminSeedsAdminAndMenus(t *testing.T) {
 		t.Fatalf("api keys menu uri = %q, want /tools/api-keys", apiKeysURI)
 	}
 
+	if _, err := db.Exec(`INSERT INTO goadmin_menu (id, parent_id, title, icon, uri) VALUES
+		(110, 0, 'Utilities', '', ''), (111, 110, 'IP Lookup', '', '/tools/ip'), (112, 110, 'QR Code', '', '/tools/qrcode');
+		INSERT INTO goadmin_role_menu (role_id, menu_id) VALUES (1, 110), (1, 111), (1, 112)`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO goadmin_site ("key", value, state) VALUES ('index_url', '/admin', 1)`); err != nil {
 		t.Fatalf("insert stale index_url: %v", err)
 	}
 	if err := migrateGoAdmin(context.Background(), db, "admin", "secret"); err != nil {
 		t.Fatalf("second migrateGoAdmin() error = %v", err)
+	}
+	var tools int
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM goadmin_menu WHERE id IN (110,111,112)) +
+		(SELECT COUNT(*) FROM goadmin_role_menu WHERE menu_id IN (110,111,112))`).Scan(&tools); err != nil || tools != 0 {
+		t.Fatalf("obsolete menus or role mappings = %d, err = %v", tools, err)
 	}
 	var indexURL string
 	if err := db.QueryRow(`SELECT value FROM goadmin_site WHERE "key" = 'index_url'`).Scan(&indexURL); err != nil {

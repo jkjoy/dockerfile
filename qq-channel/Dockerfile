@@ -6,6 +6,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force \
     && mkdir -m 0700 /data && chown node:node /data
 COPY --chown=node:node src/ ./src/
+COPY geoip/ ./geoip/
 USER node
 VOLUME ["/data"]
 EXPOSE 8080

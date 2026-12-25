@@ -1,5 +1,5 @@
 {
-  "name": "enhancement-qq-channel",
+  "name": "qq-channel",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,9 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@tencent-connect/qqbot-nodejs": "1.0.5"
+    "@tencent-connect/qqbot-nodejs": "1.0.5",
+    "mmdb-lib": "3.0.5",
+    "qqwry-lite": "0.2.1",
+    "qrcode": "1.5.4"
   }
 }

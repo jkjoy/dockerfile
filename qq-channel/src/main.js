@@ -14,7 +14,7 @@ bot.on('message', async (_context, message) => {
 });
 await service.listen();
 service.startWorker();
-console.log('QQ channel API listening on port ' + config.port);
+console.log('QQ channel health checks listening on port ' + config.port);
 let stopping = false;
 async function shutdown(code = 0) {
   if (stopping) return;

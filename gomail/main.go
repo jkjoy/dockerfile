@@ -32,16 +32,13 @@ import (
 )
 
 const (
-	defaultAddr        = ":8080"
-	defaultDBPath      = "gomail.db"
-	sendMailPerm       = "send:mail"
-	ipLookupPerm       = "lookup:ip"
-	qrcodeGeneratePerm = "generate:qrcode"
-	maxJSONBodyBytes   = 1 << 20
-	maxRecipients      = 100
-	requestTimeout     = 30 * time.Second
-	defaultEncryption  = "starttls"
-	qrcodeCacheTTL     = 10 * time.Minute
+	defaultAddr       = ":8080"
+	defaultDBPath     = "gomail.db"
+	sendMailPerm      = "send:mail"
+	maxJSONBodyBytes  = 1 << 20
+	maxRecipients     = 100
+	requestTimeout    = 30 * time.Second
+	defaultEncryption = "starttls"
 )
 
 type app struct {
@@ -49,8 +46,6 @@ type app struct {
 	adminToken     string
 	goAdminEnabled bool
 	goAdminDBPath  string
-	ipLookup       *ipLookupService
-	qrCache        *qrCodeCache
 	now            func() time.Time
 }
 
@@ -162,16 +157,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ipLookup, err := newIPLookupService()
-	if err != nil {
-		log.Printf("ip lookup disabled: %v", err)
-	} else {
-		defer ipLookup.close()
-		log.Printf("ip lookup enabled: city=%s asn=%s qqwry=%s", ipLookup.cityPath, ipLookup.asnPath, ipLookup.qqwryPath)
-	}
-
 	application := newApp(db, adminToken)
-	application.ipLookup = ipLookup
 	application.enableGoAdmin(dbPath)
 
 	srv := &http.Server{
@@ -188,7 +174,6 @@ func newApp(db *sql.DB, adminToken string) *app {
 	return &app{
 		db:         db,
 		adminToken: adminToken,
-		qrCache:    newQRCodeCache(qrcodeCacheTTL),
 		now:        func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -222,15 +207,7 @@ func (a *app) routes() http.Handler {
 	r.Post("/api/admin/api-keys", a.requireAdmin(a.handleCreateAPIKey))
 	r.Get("/api/admin/api-keys", a.requireAdmin(a.handleListAPIKeys))
 	r.Delete("/api/admin/api-keys/{id}", a.requireAdmin(a.handleRevokeAPIKey))
-	r.Get("/api/admin/ip/lookup", a.requireAdmin(a.handleIPLookup))
-	r.Get("/api/admin/qrcode", a.requireAdmin(a.handleQRCode))
-	r.Post("/api/admin/qrcode", a.requireAdmin(a.handleQRCode))
 	r.Post("/api/v1/mail/send", a.requirePermission(sendMailPerm, a.handleSendMail))
-	r.Get("/api/v1/ip/me", a.requirePermission(ipLookupPerm, a.handleIPMe))
-	r.Get("/api/v1/ip/{ip}", a.requirePermission(ipLookupPerm, a.handleIPLookup))
-	r.Get("/api/v1/ip", a.requirePermission(ipLookupPerm, a.handleIPLookup))
-	r.Get("/api/v1/qrcode", a.requirePermission(qrcodeGeneratePerm, a.handleQRCode))
-	r.Post("/api/v1/qrcode", a.requirePermission(qrcodeGeneratePerm, a.handleQRCode))
 
 	return withTimeout(withLogging(r))
 }
@@ -273,6 +250,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			revoked_at TEXT,
 			last_used_at TEXT
 		);`,
+		`UPDATE api_keys SET permissions = (
+			SELECT json_group_array(value) FROM json_each(api_keys.permissions)
+			WHERE value NOT IN ('lookup:ip', 'generate:qrcode')
+		) WHERE json_valid(permissions) AND (permissions LIKE '%"lookup:ip"%' OR permissions LIKE '%"generate:qrcode"%');`,
 		`CREATE TABLE IF NOT EXISTS email_logs (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			api_key_id INTEGER,
@@ -368,15 +349,9 @@ func (a *app) requirePermission(permission string, next http.HandlerFunc) http.H
 }
 
 func (a *app) handleHealth(w http.ResponseWriter, r *http.Request) {
-	ipStatus := "disabled"
-	if a.ipLookup.enabled() {
-		ipStatus = "ok"
-	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "ok",
 		"mail":   "ok",
-		"ip":     ipStatus,
-		"qrcode": "ok",
 	})
 }
 
@@ -630,77 +605,6 @@ func (a *app) handleSendMail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
-}
-
-func (a *app) handleIPLookup(w http.ResponseWriter, r *http.Request) {
-	ip := requestIPValue(r)
-	if ip == "" {
-		writeError(w, http.StatusBadRequest, "ip is required")
-		return
-	}
-
-	result, err := a.ipLookup.query(ip)
-	if err != nil {
-		writeError(w, mailErrorStatus(err), err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-func (a *app) handleIPMe(w http.ResponseWriter, r *http.Request) {
-	ip := clientIPFromRequest(r)
-	if ip == "" {
-		writeError(w, http.StatusBadRequest, "client ip not found")
-		return
-	}
-
-	result, err := a.ipLookup.query(ip)
-	if err != nil {
-		writeError(w, mailErrorStatus(err), err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-func (a *app) handleQRCode(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeQRCodeRequest(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	image, err := a.qrCodeImage(req)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to generate qrcode")
-		return
-	}
-
-	w.Header().Set("Content-Type", image.ContentType)
-	w.Header().Set("Content-Disposition", `inline; filename="`+image.Filename+`"`)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(image.Data)
-}
-
-func (a *app) qrCodeImage(req qrCodeRequest) (qrCodeImage, error) {
-	key := qrCodeCacheKey(req)
-	if data, ok := a.qrCache.get(key); ok {
-		return qrCodeImageFromData(req, data), nil
-	}
-
-	image, err := renderQRCode(req)
-	if err != nil {
-		return qrCodeImage{}, err
-	}
-	a.qrCache.set(key, image.Data)
-	return image, nil
-}
-
-func qrCodeImageFromData(req qrCodeRequest, data []byte) qrCodeImage {
-	if req.Format == "svg" {
-		return qrCodeImage{Data: data, ContentType: "image/svg+xml", Filename: "qrcode.svg"}
-	}
-	return qrCodeImage{Data: data, ContentType: "image/png", Filename: "qrcode.png"}
 }
 
 func (a *app) sendMail(ctx context.Context, req sendMailRequest, apiKeyID *int64) (sendMailResponse, error) {
@@ -991,7 +895,7 @@ func validatePermissions(permissions []string) error {
 		if permission == "" {
 			return errors.New("permissions cannot contain empty values")
 		}
-		if !supportedPermission(permission) {
+		if permission != sendMailPerm {
 			return fmt.Errorf("unsupported permission: %s", permission)
 		}
 		if seen[permission] {
@@ -1011,15 +915,6 @@ func normalizePermissions(permissions []string) []string {
 		}
 	}
 	return out
-}
-
-func supportedPermission(permission string) bool {
-	switch permission {
-	case sendMailPerm, ipLookupPerm, qrcodeGeneratePerm:
-		return true
-	default:
-		return false
-	}
 }
 
 func buildMailMessage(cfg smtpConfig, req sendMailRequest, now time.Time) ([]byte, []string, error) {
