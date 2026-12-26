@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -148,6 +149,14 @@ type delivery struct {
 	result response
 }
 
+type discovery struct {
+	chat     int64
+	statusID int64
+	inputURL string
+	result   discoveredFeed
+	err      error
+}
+
 func (b *bot) delivered(d delivery) {
 	f := d.f
 	cursor, ok := f.Users[d.chat]
@@ -173,8 +182,13 @@ func (b *bot) delivered(d delivery) {
 func (b *bot) run(api telegram, interval time.Duration) {
 	in, replies := make(chan update), make(chan reply)
 	go api.listen(in, replies)
-	checked, sent := make(chan check), make(chan delivery)
-	checking, sending := 0, false
+	checked, sent, discovered := make(chan check), make(chan delivery), make(chan discovery)
+	checking, sending, discovering := 0, false, 0
+	discoverByChat := make(map[int64]int)
+	discoverFn := b.discover
+	if discoverFn == nil {
+		discoverFn = discoverFeed
+	}
 	var nextSend time.Time
 	// Only this loop mutates state. Network workers get immutable request values.
 	for {
@@ -224,7 +238,50 @@ func (b *bot) run(api telegram, interval time.Duration) {
 		}
 		select {
 		case u := <-in:
+			if chat, raw, ok := b.addRequest(u); ok {
+				if discovering >= 4 || discoverByChat[chat] >= 2 {
+					replies <- menu("正在识别其他订阅地址，请稍候再试。")
+					continue
+				}
+				discovering++
+				discoverByChat[chat]++
+				replies <- reply{}
+				go func(chat int64, raw string) {
+					var statusID int64
+					if r := api.send(chat, 0, reply{text: "🔍 正在识别订阅地址…\n" + clean(raw, 180)}); r.OK {
+						var sentMsg struct {
+							ID int64 `json:"message_id"`
+						}
+						if json.Unmarshal(r.Result, &sentMsg) == nil {
+							statusID = sentMsg.ID
+						}
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					res, err := discoverFn(ctx, raw)
+					cancel()
+					discovered <- discovery{chat: chat, statusID: statusID, inputURL: raw, result: res, err: err}
+				}(chat, raw)
+				continue
+			}
 			replies <- b.handle(u)
+		case d := <-discovered:
+			discovering--
+			if n := discoverByChat[d.chat] - 1; n <= 0 {
+				delete(discoverByChat, d.chat)
+			} else {
+				discoverByChat[d.chat] = n
+			}
+			out := b.finishDiscovery(d, interval)
+			go func(chat, editID int64, out reply) {
+				if editID != 0 {
+					if r := api.send(chat, editID, out); r.OK {
+						return
+					}
+				}
+				if r := api.send(chat, 0, out); !r.OK {
+					log.Printf("Telegram discovery reply failed (code %d)", r.Code)
+				}
+			}(d.chat, d.statusID, out)
 		case c := <-checked:
 			checking--
 			f := c.f

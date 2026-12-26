@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
@@ -87,35 +89,45 @@ type snapshot struct {
 }
 
 func fetch(raw, etag, modified string) (snapshot, error) {
-	req, err := http.NewRequest("GET", raw, nil)
+	s, _, err := fetchWithClient(context.Background(), feedClient, raw, etag, modified)
+	return s, err
+}
+
+func fetchWithClient(ctx context.Context, client *http.Client, raw, etag, modified string) (snapshot, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
-		return snapshot{}, err
+		return snapshot{}, "", err
 	}
 	req.Header.Set("User-Agent", "rss2telegram/1.0")
+	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1")
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
 	if modified != "" {
 		req.Header.Set("If-Modified-Since", modified)
 	}
-	res, err := feedClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
-		return snapshot{}, err
+		return snapshot{}, "", err
 	}
 	defer res.Body.Close()
 	if res.StatusCode == 304 && (etag != "" || modified != "") {
-		return snapshot{unchanged: true}, nil
+		return snapshot{unchanged: true}, "", nil
 	}
 	if res.StatusCode != 200 {
-		return snapshot{}, errors.New("feed HTTP error")
+		return snapshot{}, "", errors.New("feed HTTP error")
 	}
 	data := &io.LimitedReader{R: res.Body, N: 4<<20 + 1}
 	s, err := parse(data, res.Request.URL)
 	if data.N == 0 {
-		return snapshot{}, errors.New("feed too large")
+		return snapshot{}, "", errors.New("feed too large")
 	}
 	s.etag, s.modified = res.Header.Get("ETag"), res.Header.Get("Last-Modified")
-	return s, err
+	finalURL := raw
+	if res.Request != nil && res.Request.URL != nil {
+		finalURL = res.Request.URL.String()
+	}
+	return s, finalURL, err
 }
 
 var tags = regexp.MustCompile(`<[^>]*>`)
@@ -174,7 +186,11 @@ func readArticle(d *xml.Decoder, el *xml.StartElement, base *url.URL) (article, 
 }
 
 func parse(r io.Reader, base *url.URL) (snapshot, error) {
-	d := xml.NewDecoder(r)
+	br := bufio.NewReader(r)
+	if bom, err := br.Peek(3); err == nil && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+	d := xml.NewDecoder(br)
 	var s snapshot
 	var root string
 	var channel, valid bool

@@ -25,7 +25,7 @@ func (api telegram) registerCommands() {
 		"scope": map[string]string{"type": "all_private_chats"},
 		"commands": []map[string]string{
 			{"command": "menu", "description": "打开订阅菜单"},
-			{"command": "add", "description": "添加 RSS 或 Atom 订阅"},
+			{"command": "add", "description": "添加网站或 RSS / Atom 订阅"},
 			{"command": "list", "description": "查看我的订阅和读取状态"},
 			{"command": "remove", "description": "取消订阅"},
 			{"command": "help", "description": "查看使用帮助"},
@@ -45,12 +45,12 @@ func (api telegram) registerCommands() {
 	}
 }
 
-const help = `直接发送 RSS 或 Atom 地址即可订阅。首次读取时跳过历史文章，之后有新文章会通知你。
+const help = `直接发送网站地址或 RSS / Atom 链接即可订阅（支持自动识别订阅地址）。首次读取时跳过历史文章，之后有新文章会通知你。
 
 在「我的订阅」中可以查看读取状态、翻页或退订。也可以使用以下命令。
 
 /menu 打开主菜单
-/add https://example.org/feed.xml 添加订阅
+/add https://example.org 自动识别并添加订阅
 /list 查看订阅，/list 2 查看第 2 页
 /remove 从列表中选择退订
 /remove 3 直接退订 #3`
@@ -65,26 +65,81 @@ func menu(text string) reply {
 	return reply{text, [][]button{{addButton, listButton}, {{"❓ 使用帮助", "help"}}}}
 }
 
-func (b *bot) command(chat int64, text string) reply {
+func parseCommand(text string) (string, string) {
 	p := strings.Fields(text)
-	if len(p) == 0 || len(p) > 2 {
-		return helpMenu()
+	if len(p) == 0 {
+		return "", ""
 	}
-	cmd, _, _ := strings.Cut(strings.ToLower(p[0]), "@")
-	arg := ""
-	if len(p) == 2 {
-		arg = p[1]
-	} else if strings.HasPrefix(cmd, "http") {
-		cmd, arg = "/add", p[0]
+	if strings.HasPrefix(p[0], "/") {
+		if len(p) > 2 {
+			return "", ""
+		}
+		cmd, _, _ := strings.Cut(strings.ToLower(p[0]), "@")
+		arg := ""
+		if len(p) == 2 {
+			arg = p[1]
+		}
+		return cmd, arg
 	}
+	if len(p) == 1 {
+		low := strings.ToLower(p[0])
+		if strings.HasPrefix(low, "http") || inputURL(p[0]) != "" {
+			return "/add", p[0]
+		}
+		return "", ""
+	}
+	var found string
+	for _, tok := range p {
+		low := strings.ToLower(strings.TrimPrefix(tok, "<"))
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+			continue
+		}
+		if u := inputURL(tok); u != "" {
+			if found != "" && found != u {
+				return "", ""
+			}
+			found = u
+		}
+	}
+	if found != "" {
+		return "/add", found
+	}
+	return "", ""
+}
+
+func (b *bot) addRequest(u update) (int64, string, bool) {
+	if u.Callback != nil {
+		return 0, "", false
+	}
+	m := u.Message
+	if m.Chat.Type != "private" || m.Chat.ID <= 0 || !b.canUse(m.Chat.ID) || m.Text == "" {
+		return 0, "", false
+	}
+	cmd, arg := parseCommand(m.Text)
+	if cmd != "/add" || arg == "" {
+		return 0, "", false
+	}
+	raw := inputURL(arg)
+	if raw == "" {
+		return 0, "", false
+	}
+	existing, errMsg := b.checkAdd(m.Chat.ID, raw)
+	if errMsg != "" || (existing != nil && existing.Ready) {
+		return 0, "", false
+	}
+	return m.Chat.ID, raw, true
+}
+
+func (b *bot) command(chat int64, text string) reply {
+	cmd, arg := parseCommand(text)
 	switch cmd {
 	case "/start", "/menu":
-		return menu("RSS 订阅助手\n\n直接发送 RSS 或 Atom 地址即可订阅。有新文章时，我会在这里通知你。")
+		return menu("RSS 订阅助手\n\n直接发送网站地址或 RSS / Atom 链接即可订阅（支持自动识别订阅地址）。有新文章时，我会在这里通知你。")
 	case "/help":
 		return helpMenu()
 	case "/add":
 		if arg == "" {
-			return reply{"请发送 RSS 或 Atom 订阅地址，例如 https://example.org/feed.xml\n\n首次读取会跳过历史文章。", [][]button{{listButton, homeButton}}}
+			return reply{"请发送网站地址或 RSS / Atom 订阅链接，例如 https://example.org 或 https://example.org/feed.xml\n\n支持自动识别订阅地址，首次读取会跳过历史文章。", [][]button{{listButton, homeButton}}}
 		}
 		return menu(b.add(chat, arg))
 	case "/remove":
@@ -125,7 +180,7 @@ func (b *bot) list(chat int64, page int, fromButton bool) reply {
 		}
 	}
 	if len(ids) == 0 {
-		return reply{"还没有订阅。直接发送 RSS 或 Atom 地址即可添加。", [][]button{{addButton, homeButton}}}
+		return reply{"还没有订阅。直接发送网站地址或 RSS / Atom 链接即可添加。", [][]button{{addButton, homeButton}}}
 	}
 	slices.Sort(ids)
 	const size = 5
