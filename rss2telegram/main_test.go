@@ -91,7 +91,7 @@ func TestTelegramMenu(t *testing.T) {
 func TestCallbackAccess(t *testing.T) {
 	b := load(t.TempDir(), map[int64]bool{7: true})
 	b.command(7, "https://example.org/feed")
-	remove := buttonData(t, b.command(7, "/list"), "退订 #1")
+	remove := buttonData(t, b.command(7, "/remove"), "退订 #1")
 	confirm := buttonData(t, b.callback(7, remove), "确认退订")
 	for _, raw := range []string{
 		`{"id":"x","from":{"id":8},"message":{"message_id":1,"chat":{"type":"private","id":7}}}`,

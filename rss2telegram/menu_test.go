@@ -44,9 +44,21 @@ func TestMenuNavigation(t *testing.T) {
 	if !strings.Contains(first.text, "https://example.org/1") || strings.Contains(first.text, "https://example.org/6") {
 		t.Fatalf("unexpected first page: %q", first.text)
 	}
-	buttonData(t, first, "退订 #5")
+	for _, row := range first.keyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, "退订") {
+				t.Fatalf("list view should not contain unsubscribe buttons, found %q", btn.Text)
+			}
+		}
+	}
 	second := b.callback(1, buttonData(t, first, "下一页 ▶"))
-	buttonData(t, second, "退订 #6")
+	for _, row := range second.keyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, "退订") {
+				t.Fatalf("list page 2 should not contain unsubscribe buttons, found %q", btn.Text)
+			}
+		}
+	}
 	if second.text != b.command(1, "/list 2").text {
 		t.Fatal("next page differs from /list 2")
 	}
@@ -54,14 +66,22 @@ func TestMenuNavigation(t *testing.T) {
 		t.Fatalf("previous page did not restore page one: %q", prev.text)
 	}
 
-	ask := b.callback(1, buttonData(t, second, "退订 #6"))
-	if back := b.callback(1, buttonData(t, ask, "返回列表")); back.text != second.text {
-		t.Fatal("back should keep the subscription and restore the current page")
+	rmFirst := b.callback(1, buttonData(t, b.command(1, "/menu"), "🗑️ 退订管理"))
+	buttonData(t, rmFirst, "退订 #5")
+	rmSecond := b.callback(1, buttonData(t, rmFirst, "下一页 ▶"))
+	buttonData(t, rmSecond, "退订 #6")
+	if prev := b.callback(1, buttonData(t, rmSecond, "◀ 上一页")); prev.text != rmFirst.text {
+		t.Fatalf("previous unsubscribe page did not restore page one: %q", prev.text)
 	}
-	ask = b.callback(1, buttonData(t, second, "退订 #6"))
+
+	ask := b.callback(1, buttonData(t, rmSecond, "退订 #6"))
+	if back := b.callback(1, buttonData(t, ask, "返回退订")); back.text != rmSecond.text {
+		t.Fatal("back should keep the subscription and restore the current unsubscribe page")
+	}
+	ask = b.callback(1, buttonData(t, rmSecond, "退订 #6"))
 	result := b.callback(1, buttonData(t, ask, "确认退订"))
-	if !strings.Contains(result.text, "我的订阅（1/1）") || len(b.feeds) != 5 {
-		t.Fatalf("expected to return to the last remaining page, got %q", result.text)
+	if !strings.Contains(result.text, "退订管理（1/1）") || len(b.feeds) != 5 {
+		t.Fatalf("expected to return to the last remaining unsubscribe page, got %q", result.text)
 	}
 }
 
@@ -94,7 +114,7 @@ func TestStaleUnsubscribeButton(t *testing.T) {
 	dir := t.TempDir()
 	b := load(dir, nil)
 	b.command(1, "/add https://example.org/old")
-	remove := buttonData(t, b.command(1, "/list"), "退订 #1")
+	remove := buttonData(t, b.command(1, "/remove"), "退订 #1")
 	confirm := buttonData(t, b.callback(1, remove), "确认退订")
 	b.command(1, "/remove #1")
 	if len(b.feeds) != 0 {
@@ -104,7 +124,7 @@ func TestStaleUnsubscribeButton(t *testing.T) {
 	// Restarting can assign the same ID to a different URL.
 	b = load(dir, nil)
 	b.command(1, "https://example.org/new")
-	buttonData(t, b.command(1, "/list"), "退订 #1")
+	buttonData(t, b.command(1, "/remove"), "退订 #1")
 	b.callback(1, confirm)
 	if !strings.Contains(b.command(1, "/list").text, "https://example.org/new") {
 		t.Fatal("old confirmation removed a new subscription")
