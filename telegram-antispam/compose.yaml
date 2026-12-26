@@ -1,0 +1,17 @@
+services:
+  telegram-antispam:
+    build: .
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN}
+      ALLOWED_CHATS: ${ALLOWED_CHATS:-}
+      EXEMPT_USERS: ${EXEMPT_USERS:-}
+      DRY_RUN: ${DRY_RUN:-false}
+      BUILTIN_RULES: ${BUILTIN_RULES:-true}
+      BLOCK_KEYWORDS: ${BLOCK_KEYWORDS:-}
+      BLOCK_REGEX: ${BLOCK_REGEX:-}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

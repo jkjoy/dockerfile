@@ -1,6 +1,10 @@
 # Docker Images
 Dockerfile
 
+## Telegram 群组反垃圾机器人
+
+[telegram-antispam](telegram-antispam/README.md)：命中多语言广告或自定义违规规则时，自动删除消息并封禁发言人。成员也可回复消息发起举报，满 4 人赞成后删帖，普通群移除发言人，超级群禁言。支持管理员豁免、指定群组、用户白名单和试运行。Go + Docker Compose，无需开放端口。
+
 ## Mastodon Telegram Bot
 
 [mastodon-tgbot](mastodon-tgbot/README.md)：基于 Python 的多用户 Fediverse（兼容 Mastodon、Pleroma / Akkoma、GoToSocial、Hollo、Misskey / Sharkey / Firefish）× Telegram 实时通知与交互机器人，支持 OAuth / MiAuth 自动识别授权、WebSocket 实时通知推送（自动回退轮询）、内联按钮点赞/转嘟/收藏/回复、引用回复、首页时间线拉取（`/home`）、图文/多图发帖及 HTTP/SOCKS5 代理。镜像为 `jkjoy/mastodon-tgbot:latest`（支持 amd64、arm64）。
