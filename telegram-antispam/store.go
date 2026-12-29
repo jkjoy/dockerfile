@@ -11,6 +11,7 @@ type settings struct {
 	Disabled   bool
 	DryRun     bool
 	ReportsOff bool
+	JoinOff    bool
 	BuiltinOff bool
 	Action     string
 	Threshold  int
@@ -41,6 +42,12 @@ type store struct {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS join_checks (
+	chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+	message_id INTEGER NOT NULL, nonce TEXT NOT NULL,
+	correct INTEGER NOT NULL, deadline INTEGER NOT NULL,
+	PRIMARY KEY(chat_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS settings (
 	chat_id INTEGER PRIMARY KEY,
 	config TEXT NOT NULL

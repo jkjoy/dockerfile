@@ -34,7 +34,7 @@ func TestPollEditedSpam(t *testing.T) {
 		if method == "getUpdates" {
 			switch args["offset"] {
 			case float64(0):
-				if !reflect.DeepEqual(args["allowed_updates"], []any{"message", "edited_message", "my_chat_member", "poll", "poll_answer", "callback_query"}) {
+				if !reflect.DeepEqual(args["allowed_updates"], []any{"message", "edited_message", "my_chat_member", "poll", "poll_answer", "callback_query", "chat_member"}) {
 					t.Errorf("unexpected updates: %v", args)
 				}
 				io.WriteString(w, `{"ok":true,"result":[

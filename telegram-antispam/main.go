@@ -22,8 +22,9 @@ func (c chat) isGroup() bool {
 }
 
 type user struct {
-	ID    int64 `json:"id"`
-	IsBot bool  `json:"is_bot"`
+	ID    int64  `json:"id"`
+	IsBot bool   `json:"is_bot"`
+	Name  string `json:"first_name"`
 }
 
 type entity struct {
@@ -64,6 +65,7 @@ type update struct {
 	Poll          *poll          `json:"poll"`
 	PollAnswer    *pollAnswer    `json:"poll_answer"`
 	Callback      *callbackQuery `json:"callback_query"`
+	Member        *membership    `json:"chat_member"`
 	MyChatMember  *struct {
 		Chat chat       `json:"chat"`
 		New  chatMember `json:"new_chat_member"`
@@ -76,10 +78,19 @@ type bot struct {
 	api      telegram
 	username string
 	reports  map[string]*report
+	joins    map[joinKey]challenge
 }
 
 func (b *bot) handle(ctx context.Context, u update) {
+	if u.Member != nil {
+		b.membershipChanged(ctx, u.Member)
+		return
+	}
 	if u.Callback != nil {
+		if strings.HasPrefix(u.Callback.Data, "join:") {
+			b.answerJoin(ctx, u.Callback)
+			return
+		}
 		b.callback(ctx, u.Callback)
 		return
 	}
@@ -98,6 +109,9 @@ func (b *bot) handle(ctx context.Context, u update) {
 			return
 		}
 		b.track(change.Chat, change.New.Status)
+		if change.New.Status != "administrator" || !change.New.CanRestrict {
+			b.cancelJoins(ctx, change.Chat.ID, true)
+		}
 		log.Printf("chat=%d bot_status=%s can_delete=%t can_restrict=%t", change.Chat.ID,
 			change.New.Status, change.New.CanDelete, change.New.CanRestrict)
 		return
@@ -252,18 +266,22 @@ func (b *bot) run(ctx context.Context) error {
 		b.expireReports(time.Now())
 		var batch []update
 		err := b.api.call(ctx, "getUpdates", map[string]any{
-			"offset": offset, "timeout": 45, "limit": 20,
-			"allowed_updates": []string{"message", "edited_message", "my_chat_member", "poll", "poll_answer", "callback_query"},
+			"offset": offset, "timeout": b.pollSeconds(time.Now()), "limit": 20,
+			"allowed_updates": []string{"message", "edited_message", "my_chat_member", "poll", "poll_answer", "callback_query", "chat_member"},
 		}, &batch)
 		if err != nil {
 			return err
 		}
+		received := time.Now()
 		for _, u := range batch {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			b.handle(ctx, u)
 			offset = u.ID + 1
+		}
+		if len(batch) < 20 {
+			b.expireJoins(ctx, received)
 		}
 	}
 	return ctx.Err()
@@ -281,6 +299,9 @@ func main() {
 		log.Fatal(err)
 	}
 	defer b.db.close()
+	if err := b.restoreJoins(); err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("Telegram antispam started: dry_run=%t builtin_rules=%t keywords=%d regex=%d",
 		c.dryRun, c.rules.builtin, len(c.rules.keywords), len(c.rules.patterns))
 	if err := b.run(ctx); err != nil && ctx.Err() == nil {

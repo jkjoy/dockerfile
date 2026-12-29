@@ -11,7 +11,7 @@ import (
 )
 
 var china = time.FixedZone("UTC+8", 8*3600)
-var actionName = map[string]string{"ban": "删帖并封禁", "mute": "删帖并禁言", "delete": "仅删帖", "unban": "解除封禁"}
+var actionName = map[string]string{"ban": "删帖并封禁", "mute": "删帖并禁言", "delete": "仅删帖", "unban": "解除封禁", "kick": "移出群组"}
 var listName = map[string]string{"words": "关键词", "regex": "正则规则", "white": "白名单", "black": "黑名单"}
 
 func label(on bool) string {
@@ -92,6 +92,7 @@ func (b *bot) show(ctx context.Context, uid int64, s *panel, page, note string) 
 		}
 		text = fmt.Sprintf("🛡 群组管理\n%s\n\n防护：%s\n模式：%s\n自动处罚：%s\n举报：%s · %d 票\n\n%s", title, label(!p.Disabled), mode, actionName[p.Action], label(!p.ReportsOff), p.Threshold, counts)
 		rows = []row{
+			{{"🧮 进群验证 · " + label(!p.JoinOff && !p.Disabled && !p.DryRun), "join"}},
 			{{"防护开关", "guard"}, {"⚙️ 处罚设置", "action"}},
 			{{"📝 关键词", "words"}, {"🔍 正则规则", "regex"}},
 			{{"👥 白名单", "white"}, {"🚫 黑名单", "black"}},
@@ -103,6 +104,12 @@ func (b *bot) show(ctx context.Context, uid int64, s *panel, page, note string) 
 			rows = append(rows, row{{"切换群组", "groups"}})
 		}
 		back = row{{"刷新", "home"}, {"关闭菜单", "close"}}
+	case "join":
+		text = "🧮 进群验证：" + label(!p.JoinOff) + "\n\n新成员须在 60 秒内本人点选随机算术题的正确答案。答错一次或超时将移出群组，允许重新加入。管理员、机器人和白名单用户免验。\n\n关闭验证会取消本群正在进行的题目。"
+		if p.Disabled || p.DryRun {
+			text += "\n当前防护已暂停或处于试运行，验证暂不执行。"
+		}
+		rows = append(rows, row{{"开启验证", "set:join:on"}, {"关闭验证", "set:join:off"}})
 	case "guard":
 		text = "防护：" + label(!p.Disabled) + "\n当前模式：" + mode + "\n\n关闭防护会暂停自动拦截和举报。切换到试运行后只记录命中，不再处罚。两者都会取消进行中的举报。"
 		rows = append(rows, row{{"开启防护", "set:guard:on"}, {"暂停防护", "set:guard:off"}})
@@ -191,7 +198,7 @@ func (b *bot) show(ctx context.Context, uid int64, s *panel, page, note string) 
 			if !e.Success {
 				status = "失败"
 			}
-			if e.Action != "unban" && !e.Deleted {
+			if e.Action != "unban" && e.Action != "kick" && !e.Deleted {
 				status += " · 未删除"
 			}
 			text += fmt.Sprintf("\n\n%s · 用户 %d\n%s / %s · %s", time.Unix(e.At, 0).In(china).Format("01-02 15:04"), e.User, e.Reason, actionName[e.Action], status)
@@ -250,6 +257,8 @@ func (b *bot) change(ctx context.Context, uid int64, s *panel, kind, rest string
 		switch key {
 		case "guard":
 			cfg.Disabled = value == "off"
+		case "join":
+			cfg.JoinOff = value == "off"
 		case "mode":
 			cfg.DryRun = value == "test"
 			page = "guard"
@@ -275,6 +284,7 @@ func (b *bot) persist(ctx context.Context, uid int64, s *panel, page string, cfg
 		b.notice(ctx, uid, "保存失败，未修改设置。")
 		return
 	}
+	b.cancelJoins(ctx, s.group, false)
 	b.show(ctx, uid, s, page, "✅ 已保存，立即生效。")
 }
 
