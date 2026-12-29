@@ -13,6 +13,7 @@ type config struct {
 	token  string
 	chats  map[int64]bool
 	exempt map[int64]bool
+	owners map[int64]bool
 	dryRun bool
 	rules  *rules
 }
@@ -31,6 +32,9 @@ func readConfig() (config, error) {
 		return c, err
 	}
 	if c.dryRun, err = readBool("DRY_RUN", false); err != nil {
+		return c, err
+	}
+	if c.owners, err = readIDs("SUPER_ADMINS", false); err != nil {
 		return c, err
 	}
 	builtin, err := readBool("BUILTIN_RULES", true)

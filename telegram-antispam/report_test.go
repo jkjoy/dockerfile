@@ -17,14 +17,15 @@ const reportUpdate = `{"message":{"chat":{"id":-1001,"type":"supergroup"},"messa
 
 type reportFixture struct {
 	bot
-	t       *testing.T
-	basic   bool
-	status  map[int64]string
-	checked map[int64]int
-	polls   int
-	mutes   int
-	bans    int
-	deleted map[int64]int
+	t        *testing.T
+	basic    bool
+	status   map[int64]string
+	checked  map[int64]int
+	polls    int
+	question string
+	mutes    int
+	bans     int
+	deleted  map[int64]int
 }
 
 func newReportFixture(t *testing.T) *reportFixture {
@@ -60,6 +61,7 @@ func newReportFixture(t *testing.T) *reportFixture {
 			result = fmt.Sprintf(`{"user":{"id":%d},"status":"%s"}`, a.UserID, status)
 		case "sendPoll":
 			f.polls++
+			f.question = a.Question
 			if strings.Contains(a.Question, "移出") != f.basic || strings.Contains(a.Question, "禁言") == f.basic {
 				t.Errorf("wrong action in poll question: %s", a.Question)
 			}
@@ -236,5 +238,62 @@ func TestReportRoutingAndExpiry(t *testing.T) {
 	f.expireReports(time.Now())
 	if f.mutes != 0 || len(f.deleted) != 0 || len(f.reports) != 0 {
 		t.Fatal("expired poll was acted on or retained")
+	}
+}
+
+func TestReportPolicySnapshot(t *testing.T) {
+	f := newReportFixture(t)
+	f.db = moderationDB(t)
+	if err := f.saveSettings(-1001, settings{Threshold: 3, Action: "delete"}); err != nil {
+		t.Fatal(err)
+	}
+	f.send(fmt.Sprintf(reportUpdate, "/report"))
+	if !strings.Contains(f.question, "满 3 名群成员") {
+		t.Fatalf("wrong threshold: %s", f.question)
+	}
+	f.vote(1, "0")
+	if err := f.saveSettings(-1001, settings{Threshold: 2, Action: "ban"}); err != nil {
+		t.Fatal(err)
+	}
+	f.vote(2, "0")
+	if f.mutes != 0 || f.bans != 0 || len(f.deleted) != 0 {
+		t.Fatal("changed threshold retroactively")
+	}
+	f.vote(3, "0")
+	if f.mutes != 1 || f.bans != 0 || f.deleted[20] != 1 || f.deleted[21] != 1 {
+		t.Fatalf("did not honor ballot: mutes=%d bans=%d deleted=%v", f.mutes, f.bans, f.deleted)
+	}
+	events, err := f.db.recent(-1001)
+	if err != nil || len(events) != 1 || events[0].At <= 0 || events[0].User != 8 || events[0].Reason != "report" ||
+		events[0].Action != "mute" || !events[0].Success || !events[0].Deleted {
+		t.Fatalf("wrong report record: %+v (%v)", events, err)
+	}
+}
+
+func TestReportPolicyChanges(t *testing.T) {
+	for name, changed := range map[string]settings{
+		"disabled": {Disabled: true}, "dry run": {DryRun: true},
+		"reports off": {ReportsOff: true}, "new exemption": {White: []int64{8}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReportFixture(t)
+			f.db = moderationDB(t)
+			if err := f.saveSettings(-1001, settings{Threshold: 2}); err != nil {
+				t.Fatal(err)
+			}
+			f.send(fmt.Sprintf(reportUpdate, "/report"))
+			f.vote(1, "0")
+			if err := f.saveSettings(-1001, changed); err != nil {
+				t.Fatal(err)
+			}
+			f.vote(2, "0")
+			f.send(fmt.Sprintf(reportUpdate, "举报"))
+			if f.polls != 1 || len(f.reports) != 0 || f.mutes != 0 || f.bans != 0 || len(f.deleted) != 0 {
+				t.Fatalf("did not cancel: polls=%d pending=%v mutes=%d bans=%d deleted=%v", f.polls, f.reports, f.mutes, f.bans, f.deleted)
+			}
+			if events, err := f.db.recent(-1001); err != nil || len(events) != 0 {
+				t.Fatalf("unexpected report record: %+v (%v)", events, err)
+			}
+		})
 	}
 }

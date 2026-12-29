@@ -1,9 +1,13 @@
 services:
   telegram-antispam:
+    image: ${ANTISPAM_IMAGE:-telegram-antispam:local}
     build: .
     restart: unless-stopped
+    volumes:
+      - antispam-data:/data
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN}
+      SUPER_ADMINS: ${SUPER_ADMINS:-}
       ALLOWED_CHATS: ${ALLOWED_CHATS:-}
       EXEMPT_USERS: ${EXEMPT_USERS:-}
       DRY_RUN: ${DRY_RUN:-false}
@@ -15,3 +19,6 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+volumes:
+  antispam-data:

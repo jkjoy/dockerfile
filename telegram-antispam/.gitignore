@@ -1,3 +1,5 @@
 .env
 /telegram-antispam
 *.exe
+*.db
+*.db-*

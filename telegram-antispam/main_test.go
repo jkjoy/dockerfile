@@ -34,7 +34,7 @@ func TestPollEditedSpam(t *testing.T) {
 		if method == "getUpdates" {
 			switch args["offset"] {
 			case float64(0):
-				if !reflect.DeepEqual(args["allowed_updates"], []any{"message", "edited_message", "my_chat_member", "poll", "poll_answer"}) {
+				if !reflect.DeepEqual(args["allowed_updates"], []any{"message", "edited_message", "my_chat_member", "poll", "poll_answer", "callback_query"}) {
 					t.Errorf("unexpected updates: %v", args)
 				}
 				io.WriteString(w, `{"ok":true,"result":[
@@ -165,22 +165,165 @@ func TestModerationGuards(t *testing.T) {
 			if tt.change != nil {
 				tt.change(&m, &b.config)
 			}
-			var calls []string
-			b.api.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				method := strings.TrimPrefix(req.URL.Path, "/bot123:test/")
-				calls = append(calls, method)
-				body := `{"ok":true,"result":true}`
-				if method == tt.fail {
-					body = `{"ok":false,"error_code":400}`
-				} else if method == check {
-					body = fmt.Sprintf(`{"ok":true,"result":{"status":%q,"user":{"id":8}}}`, tt.status)
-				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
-			})
-			b.handle(t.Context(), update{Message: &m})
-			if got := strings.Join(calls, ","); got != tt.want {
+			if got := moderationCalls(t, &b, &m, tt.status, tt.fail); got != tt.want {
 				t.Errorf("calls %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func moderationCalls(t *testing.T, b *bot, m *message, status, fail string) string {
+	t.Helper()
+	var calls []string
+	b.api.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		method := strings.TrimPrefix(req.URL.Path, "/bot123:test/")
+		calls = append(calls, method)
+		body := `{"ok":true,"result":true}`
+		if method == fail {
+			body = `{"ok":false,"error_code":400}`
+		} else if method == "getChatMember" {
+			body = fmt.Sprintf(`{"ok":true,"result":{"status":%q,"user":{"id":8}}}`, status)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	b.handle(t.Context(), update{Message: m})
+	return strings.Join(calls, ",")
+}
+
+func moderationDB(t *testing.T) *store {
+	t.Helper()
+	db, err := openStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.close() })
+	return db
+}
+
+func TestGroupModeration(t *testing.T) {
+	b := bot{config: config{rules: &rules{builtin: true}}, api: newTelegram("123:test")}
+	b.db = moderationDB(t)
+	const check = "getChatMember"
+	const del = check + ",deleteMessage"
+	const mute = del + ",restrictChatMember"
+	black := []int64{8}
+	for i, tt := range []struct {
+		name, kind, status          string
+		policy                      settings
+		fail, calls, action, reason string
+	}{
+		{"keyword", "supergroup", "member", settings{Keywords: []string{"hello"}, Action: "delete", ReportsOff: true}, "", del, "delete", "keyword"},
+		{"other group", "supergroup", "", settings{}, "", "", "", ""},
+		{"blacklist", "supergroup", "member", settings{Black: black}, "deleteMessage", del + ",banChatMember", "ban", "blacklist"},
+		{"failed ban", "supergroup", "member", settings{Black: black}, "banChatMember", del + ",banChatMember", "ban", "blacklist"},
+		{"mute", "supergroup", "member", settings{Black: black, Action: "mute"}, "", mute, "mute", "blacklist"},
+		{"failed mute", "supergroup", "member", settings{Black: black, Action: "mute"}, "restrictChatMember", mute, "mute", "blacklist"},
+		{"basic mute", "group", "member", settings{Black: black, Action: "mute"}, "", del, "delete", "blacklist"},
+		{"failed deletion", "group", "member", settings{Black: black, Action: "delete"}, "deleteMessage", del, "delete", "blacklist"},
+		{"administrator", "group", "administrator", settings{Black: black}, "", check, "", ""},
+		{"whitelist", "group", "", settings{Keywords: []string{"hello"}, White: []int64{8}}, "", "", "", ""},
+		{"disabled", "group", "", settings{Black: black, Disabled: true}, "", "", "", ""},
+		{"dry run", "group", "member", settings{Black: black, DryRun: true}, "", check, "", ""},
+		{"invalid policy", "group", "", settings{Black: black, Action: "invalid"}, "", "", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			group := -1001 - int64(i)
+			if err := b.db.save(group, tt.policy); err != nil {
+				t.Fatal(err)
+			}
+			m := message{ID: 12, Chat: chat{ID: group, Type: tt.kind}, From: user{ID: 8}, Text: "hello"}
+			if got := moderationCalls(t, &b, &m, tt.status, tt.fail); got != tt.calls {
+				t.Errorf("calls %q, want %q", got, tt.calls)
+			}
+			events, err := b.db.recent(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.action == "" {
+				if len(events) != 0 {
+					t.Errorf("unexpected records: %+v", events)
+				}
+				return
+			}
+			if len(events) != 1 || events[0].At <= 0 {
+				t.Fatalf("bad records: %+v", events)
+			}
+			want := event{At: events[0].At, User: 8, Reason: tt.reason, Action: tt.action,
+				Deleted: tt.fail != "deleteMessage", Success: tt.fail == "" || (tt.fail == "deleteMessage" && tt.action != "delete")}
+			if events[0] != want {
+				t.Errorf("got %+v, want %+v", events[0], want)
+			}
+		})
+	}
+}
+
+func TestGroupCommandRouting(t *testing.T) {
+	f := newReportFixture(t)
+	f.db = moderationDB(t)
+	f.config.chats = map[int64]bool{-1001: true}
+	if err := f.db.save(-1001, settings{Keywords: []string{"/help", "/unknown", "/report"}, Action: "delete"}); err != nil {
+		t.Fatal(err)
+	}
+	f.send(`{"my_chat_member":{"chat":{"id":-1002,"type":"group"},"new_chat_member":{"status":"member"}}}`)
+	f.send(`{"message":{"message_id":1,"chat":{"id":-1002,"type":"group"},"from":{"id":8},"text":"/help"}}`)
+	if len(f.known) != 0 {
+		t.Fatal("tracked a disallowed group")
+	}
+	f.send(`{"my_chat_member":{"chat":{"id":-1001,"type":"supergroup","title":"initial"},"new_chat_member":{"status":"member"}}}`)
+	if f.known[-1001].Title != "initial" {
+		t.Fatal("missed membership update")
+	}
+	m := message{Chat: chat{ID: -1001, Type: "supergroup", Title: "new"}, From: user{ID: 8}}
+	for i, text := range []string{"/help@GroupBot", "/unknown", "/report extra", "/help@otherbot"} {
+		m.ID, m.Text = int64(i+1), text
+		f.handle(t.Context(), update{Message: &m})
+	}
+	if f.known[-1001].Title != "new" {
+		t.Fatal("missed group title on message")
+	}
+	m.ID, m.Text, m.Chat.Title = 5, "/help", "edited"
+	f.handle(t.Context(), update{EditedMessage: &m})
+	if f.known[-1001].Title != "edited" {
+		t.Fatal("missed group title on edit")
+	}
+	m.ID, m.ForwardOrigin = 6, &struct{}{}
+	f.handle(t.Context(), update{Message: &m})
+	if !reflect.DeepEqual(f.deleted, map[int64]int{2: 1, 3: 1, 4: 1, 5: 1, 6: 1}) {
+		t.Fatalf("unexpected command bypass: deleted=%v", f.deleted)
+	}
+	f.send(`{"my_chat_member":{"chat":{"id":-1001,"type":"supergroup"},"new_chat_member":{"status":"kicked"}}}`)
+	if len(f.known) != 0 {
+		t.Fatal("retained removed group")
+	}
+}
+
+func TestPrivateAndCallbackRouting(t *testing.T) {
+	b := bot{api: newTelegram("123:test"), username: "GroupBot"}
+	b.db = moderationDB(t)
+	var calls []string
+	b.api.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		method := strings.TrimPrefix(req.URL.Path, "/bot123:test/")
+		calls = append(calls, method)
+		body := `{"ok":true,"result":true}`
+		if method == "sendMessage" {
+			body = `{"ok":true,"result":{"message_id":12}}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	m := message{ID: 1, Chat: chat{ID: 8, Type: "private"}, From: user{ID: 8}, Text: "/HELP@groupbot"}
+	b.handle(t.Context(), update{Message: &m})
+	b.handle(t.Context(), update{EditedMessage: &m})
+	var u update
+	if err := json.Unmarshal([]byte(`{"callback_query":{"id":"expired","from":{"id":8}}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	u.Message = &m
+	b.handle(t.Context(), u)
+	m.From.ID = 7
+	b.handle(t.Context(), update{Message: &m})
+	m.From.ID, m.ForwardOrigin = 8, &struct{}{}
+	b.handle(t.Context(), update{Message: &m})
+	if !reflect.DeepEqual(calls, []string{"sendMessage", "answerCallbackQuery"}) {
+		t.Fatalf("unexpected private or callback routing: %v", calls)
 	}
 }

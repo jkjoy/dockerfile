@@ -29,7 +29,8 @@ type pollAnswer struct {
 type report struct {
 	group, target, reporter   int64
 	original, command, ballot int64
-	removeMember              bool
+	action                    string
+	threshold                 int
 	expires                   time.Time
 	yes                       map[int64]bool
 }
@@ -44,26 +45,11 @@ func (b *bot) expireReports(now time.Time) {
 
 func (b *bot) isReport(ctx context.Context, text string) bool {
 	cmd := strings.TrimSpace(text)
-	if cmd == "举报" || strings.EqualFold(cmd, "/report") {
-		return true
-	}
-	name, recipient, ok := strings.Cut(cmd, "@")
-	if !ok || !strings.EqualFold(name, "/report") || recipient == "" {
-		return false
-	}
-	if b.username == "" {
-		var me struct{ Username string }
-		if err := b.api.call(ctx, "getMe", map[string]any{}, &me); err != nil {
-			log.Printf("report: %v", err)
-			return false
-		}
-		b.username = me.Username
-	}
-	return strings.EqualFold(recipient, b.username)
+	return cmd == "举报" || (strings.HasPrefix(cmd, "/") && len(strings.Fields(cmd)) == 1 && b.addressed(ctx, cmd) == "/report")
 }
 
 func (b *bot) eligible(ctx context.Context, group, id int64, target bool) bool {
-	if id <= 0 || (target && b.config.exempt[id]) {
+	if id <= 0 {
 		return false
 	}
 	member, err := b.lookupMember(ctx, group, id)
@@ -93,9 +79,9 @@ func (b *bot) reportNotice(ctx context.Context, m *message, text string) {
 	}
 }
 
-func (b *bot) startReport(ctx context.Context, m *message) {
+func (b *bot) startReport(ctx context.Context, m *message, p *groupPolicy) {
 	group, target := m.Chat.ID, m.ReplyTo
-	if b.config.dryRun {
+	if p.DryRun {
 		log.Printf("chat=%d message=%d report dry_run=true", group, m.ID)
 		return
 	}
@@ -104,7 +90,7 @@ func (b *bot) startReport(ctx context.Context, m *message) {
 		return
 	}
 	if target.Chat.ID != group || target.ID <= 0 || target.ID == m.ID || target.SenderChat != nil ||
-		target.From.ID == m.From.ID || target.From.IsBot || target.From.ID <= 0 || b.config.exempt[target.From.ID] {
+		target.From.ID == m.From.ID || target.From.IsBot || target.From.ID <= 0 || p.exempt(target.From.ID) {
 		return
 	}
 	b.expireReports(time.Now())
@@ -121,15 +107,16 @@ func (b *bot) startReport(ctx context.Context, m *message) {
 		return
 	}
 	// Commit to the action shown to voters. A failed mute must not escalate to a ban.
-	removeMember := m.Chat.Type == "group"
+	action := "mute"
 	question := "是否删除原消息并禁言发送者，直到管理员解除禁言？"
-	if removeMember {
+	if m.Chat.Type == "group" {
+		action = "ban"
 		question = "是否删除原消息并将发送者移出本群？"
 	}
 	args := map[string]any{
 		"chat_id":                 group,
 		"reply_parameters":        map[string]int64{"message_id": target.ID},
-		"question":                fmt.Sprintf("%s%d 分钟内满 %d 名群成员赞成即执行。", question, int(reportLifetime.Minutes()), requiredYes),
+		"question":                fmt.Sprintf("%s%d 分钟内满 %d 名群成员赞成即执行。", question, int(reportLifetime.Minutes()), p.Threshold),
 		"options":                 []map[string]string{{"text": "赞成"}, {"text": "反对"}},
 		"open_period":             int(reportLifetime.Seconds()),
 		"protect_content":         true,
@@ -160,14 +147,19 @@ func (b *bot) startReport(ctx context.Context, m *message) {
 	b.reports[sent.Poll.ID] = &report{
 		group: group, target: target.From.ID, reporter: m.From.ID,
 		original: target.ID, command: m.ID, ballot: sent.ID,
-		removeMember: removeMember,
-		expires:      time.Now().Add(reportLifetime), yes: make(map[int64]bool),
+		action: action, threshold: p.Threshold,
+		expires: time.Now().Add(reportLifetime), yes: make(map[int64]bool),
 	}
 }
 
 func (b *bot) vote(ctx context.Context, answer *pollAnswer) {
 	r := b.reports[answer.PollID]
-	if r == nil || b.config.dryRun || !time.Now().Before(r.expires) {
+	if r == nil || !time.Now().Before(r.expires) {
+		return
+	}
+	p, ok := b.policy(r.group)
+	if !ok || p.Disabled || p.DryRun || p.ReportsOff || p.exempt(r.target) {
+		delete(b.reports, answer.PollID)
 		return
 	}
 	id := answer.User.ID
@@ -183,7 +175,7 @@ func (b *bot) vote(ctx context.Context, answer *pollAnswer) {
 		return
 	}
 	r.yes[id] = true
-	if len(r.yes) < requiredYes {
+	if len(r.yes) < r.threshold {
 		return
 	}
 
@@ -196,22 +188,10 @@ func (b *bot) vote(ctx context.Context, answer *pollAnswer) {
 	if !b.eligible(ctx, r.group, r.target, true) {
 		return
 	}
-	args := map[string]any{"chat_id": r.group, "user_id": r.target}
-	method := "restrictChatMember"
-	if r.removeMember {
-		method = "banChatMember"
-	} else {
-		args["permissions"] = map[string]bool{"can_send_messages": false}
-		args["use_independent_chat_permissions"] = true
-	}
-	err := b.api.call(ctx, method, args, nil)
-	if err != nil {
-		log.Printf("chat=%d user=%d report: %v", r.group, r.target, err)
-	}
-	for _, messageID := range []int64{r.original, r.command} {
-		if err := b.api.call(ctx, "deleteMessage", map[string]any{"chat_id": r.group, "message_id": messageID}, nil); err != nil {
-			log.Printf("chat=%d message=%d report: %v", r.group, messageID, err)
-		}
-	}
-	log.Printf("chat=%d user=%d message=%d report approved=%d action=%s success=%t", r.group, r.target, r.original, len(r.yes), method, err == nil)
+	result := event{At: time.Now().Unix(), User: r.target, Reason: "report", Action: r.action}
+	result.Success = b.restrictMember(ctx, r.group, r.target, r.action)
+	result.Deleted = b.deleteMessage(ctx, r.group, r.original)
+	b.deleteMessage(ctx, r.group, r.command)
+	b.record(r.group, result)
+	log.Printf("chat=%d user=%d message=%d report approved=%d action=%s success=%t", r.group, r.target, r.original, len(r.yes), r.action, result.Success)
 }
