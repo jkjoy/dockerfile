@@ -294,3 +294,118 @@ async def test_home_timeline_command_and_pagination(tmp_path):
     finally:
         await db.close()
 
+
+@pytest.mark.asyncio
+async def test_reply_button_clears_pending_state_so_next_message_posts_new_toot(tmp_path):
+    settings = Settings(
+        telegram_bot_token="123:fake",
+        allowed_telegram_users={500},
+        database_path=tmp_path / "reply_clear.db",
+    )
+    db = Database(settings.database_path)
+    await db.init()
+    try:
+        acc = await db.upsert_account(
+            telegram_user_id=500,
+            chat_id=500,
+            instance_url="https://mastodon.social",
+            mastodon_account_id="1",
+            acct="me",
+            username="me",
+            display_name="Me",
+            access_token="tok",
+        )
+        notif_link = await db.save_message_link(
+            chat_id=500,
+            telegram_message_id=46,
+            account_row_id=acc.id,
+            status_id="st-target",
+            author_acct="friend@remote.tld",
+            visibility="public",
+            notification_type="mention",
+        )
+
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=47))
+        mastodon = AsyncMock()
+        mastodon.create_status = AsyncMock(
+            side_effect=[
+                {
+                    "id": "st-reply",
+                    "url": "https://mastodon.social/@me/st-reply",
+                    "visibility": "unlisted",
+                    "content": "<p>@friend@remote.tld 好的</p>",
+                    "media_attachments": [],
+                },
+                {
+                    "id": "st-new",
+                    "url": "https://mastodon.social/@me/st-new",
+                    "visibility": "public",
+                    "content": "<p>这是一条全新的嘟文</p>",
+                    "media_attachments": [],
+                },
+            ]
+        )
+
+        controller = BotController(settings=settings, db=db, mastodon=mastodon, bot=bot)
+
+        # 1. User clicks "回复" button on message 46 -> sends ForceReply prompt msg 47
+        query = SimpleNamespace(
+            data=f"act:rep:{notif_link.id}",
+            message=SimpleNamespace(chat_id=500, message_id=46),
+            answer=AsyncMock(),
+        )
+        await controller.on_callback(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=500),
+                effective_chat=SimpleNamespace(id=500),
+                effective_message=None,
+                callback_query=query,
+            ),
+            SimpleNamespace(args=[]),
+        )
+        assert (500, 500) in controller._pending_replies
+
+        # 2. User answers the ForceReply prompt (Telegram sets reply_to_message=47)
+        reply_msg = _make_message(
+            message_id=48,
+            chat_id=500,
+            text="好的",
+            reply_to_message=SimpleNamespace(message_id=47),
+        )
+        await controller.on_message(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=500),
+                effective_chat=SimpleNamespace(id=500),
+                effective_message=reply_msg,
+                callback_query=None,
+            ),
+            SimpleNamespace(args=[]),
+        )
+        assert (500, 500) not in controller._pending_replies
+        assert mastodon.create_status.call_args_list[0].kwargs["in_reply_to_id"] == "st-target"
+
+        # 3. User sends a brand-new unquoted message -> MUST post as a standalone toot
+        standalone_msg = _make_message(
+            message_id=50,
+            chat_id=500,
+            text="这是一条全新的嘟文",
+            reply_to_message=None,
+        )
+        await controller.on_message(
+            SimpleNamespace(
+                effective_user=SimpleNamespace(id=500),
+                effective_chat=SimpleNamespace(id=500),
+                effective_message=standalone_msg,
+                callback_query=None,
+            ),
+            SimpleNamespace(args=[]),
+        )
+        second_kwargs = mastodon.create_status.call_args_list[1].kwargs
+        assert second_kwargs["in_reply_to_id"] is None
+        assert second_kwargs["visibility"] == "public"
+        assert second_kwargs["status"] == "这是一条全新的嘟文"
+    finally:
+        await db.close()
+
+

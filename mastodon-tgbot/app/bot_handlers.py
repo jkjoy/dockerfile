@@ -5,6 +5,7 @@ import html
 import logging
 import mimetypes
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -89,9 +90,12 @@ class BotController:
 
         self._pending_logins: Dict[int, PendingOAuthLogin] = {}
         self._pending_miauth: Dict[str, PendingMiAuthLogin] = {}
-        self._pending_replies: Dict[Tuple[int, int], int] = {}  # (chat_id, user_id) -> link_id
+        # (chat_id, user_id) -> (link_id, monotonic_expires_at)
+        self._pending_replies: Dict[Tuple[int, int], Tuple[int, float]] = {}
         self._media_groups: Dict[Tuple[int, str], List[Message]] = {}
         self._media_group_tasks: Dict[Tuple[int, str], asyncio.Task[None]] = {}
+
+    PENDING_REPLY_TTL_SECONDS = 300.0
 
     def _client_for(self, account: AccountRecord) -> Union[MastodonClient, MisskeyClient]:
         return self.misskey if account.platform == "misskey" else self.mastodon
@@ -526,6 +530,7 @@ class BotController:
             await msg.reply_text("用法：<code>/post 你的嘟文内容</code>", parse_mode=ParseMode.HTML)
             return
 
+        self._pending_replies.pop((chat.id, user.id), None)
         await self._publish_status_from_messages(
             user_id=user.id,
             chat_id=chat.id,
@@ -559,6 +564,7 @@ class BotController:
             )
             return
 
+        self._pending_replies.pop((chat.id, user.id), None)
         await self._publish_status_from_messages(
             user_id=user.id,
             chat_id=chat.id,
@@ -828,11 +834,15 @@ class BotController:
             reply_link = await self.db.get_message_link_by_telegram_msg(
                 chat_id, first_msg.reply_to_message.message_id
             )
-
-        if reply_link is None:
-            pending_link_id = self._pending_replies.pop((chat_id, user_id), None)
-            if pending_link_id is not None:
-                reply_link = await self.db.get_message_link_by_id(pending_link_id)
+            # Clear pending reply state when the user replies via ForceReply / quote-reply
+            if reply_link is not None:
+                self._pending_replies.pop((chat_id, user_id), None)
+        else:
+            pending_entry = self._pending_replies.pop((chat_id, user_id), None)
+            if pending_entry is not None:
+                pending_link_id, expires_at = pending_entry
+                if time.monotonic() <= expires_at:
+                    reply_link = await self.db.get_message_link_by_id(pending_link_id)
 
         if reply_link is not None:
             if not reply_link.status_id:
@@ -1187,7 +1197,10 @@ class BotController:
                 await query.answer("该消息无法回复", show_alert=True)
                 return
             chat_id = query.message.chat_id if query.message else link.chat_id
-            self._pending_replies[(chat_id, user_id)] = link.id
+            self._pending_replies[(chat_id, user_id)] = (
+                link.id,
+                time.monotonic() + self.PENDING_REPLY_TTL_SECONDS,
+            )
             await query.answer("请直接发送你的回复内容")
             target_label = f"@{link.author_acct}" if link.author_acct else "该嘟文"
             prompt_msg = await self.bot.send_message(
