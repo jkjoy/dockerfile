@@ -25,34 +25,6 @@ Dockerfile
 
 [qq-official-bot](qq-official-bot/README.md)：通过 QQ 官方机器人向私聊和群聊发送主动通知，提供事件验签、一次性口令绑定、持久消息队列及 Typecho Enhancement 插件接入说明。内置 [RSS / Atom 订阅](qq-official-bot/README.md#rss-订阅)，支持在 QQ 中添加、查看、退订和接收更新，无需独立 RSS 服务。
 
-## QQ weather bot
-
-仅支持nonebot2
-
-Docker run
-
-```bash
-docker run -d \
-  -e QQ_USER_ID=80116747 \
-  -e QQBOT_API_URL=https://bot.asbid.cn \
-  -e GAODE_API_KEY=你的高德APIKey \
-  -e CITY_CODE=110101 \
-  jkjoy/qq-weather-bot
-```
-
-### 环境变量名
-
-|环境变量名	|说明	|默认值|
-|---|---|---|
-|QQ_USER_ID	|接收消息的QQ号	|80116747|
-|QQBOT_API_URL	|QQBOT的API地址	|https://bot.asbid.cn/send_private_msg|
-|GAODE_API_KEY	|高德地图的API Key	|无（必须指定）|
-|CITY_CODE	|高德地图的城市编码（ADCode）	|110101（北京）|
-|SEND_FREQUENCY_MINUTES|发送频率（分钟）|60|
-|REQUEST_TIMEOUT|请求超时时间（秒）|10|
-|MAX_RETRIES|最大重试次数|3|
-|SEND_FREQUENCY_MINUTES|发送频率（分钟）|60|
-
 ## Wordpress use Sqlite
 
 ```bash
