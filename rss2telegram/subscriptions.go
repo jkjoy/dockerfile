@@ -86,6 +86,49 @@ func (b *bot) save(f *feed) {
 
 func (b *bot) canUse(chat int64) bool { return len(b.allowed) == 0 || b.allowed[chat] }
 
+func (b *bot) canUseGroup(chat, user int64) bool {
+	if len(b.allowed) == 0 || b.allowed[chat] {
+		return true
+	}
+	return user > 0 && b.allowed[user]
+}
+
+func (b *bot) canDeliver(chat int64) bool {
+	if len(b.allowed) == 0 || b.allowed[chat] {
+		return true
+	}
+	if chat < 0 {
+		for id := range b.allowed {
+			if id < 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (b *bot) migrateChat(oldChat, newChat int64) {
+	if oldChat == 0 || newChat == 0 || oldChat == newChat {
+		return
+	}
+	if t, ok := b.after[oldChat]; ok {
+		b.after[newChat] = t
+		delete(b.after, oldChat)
+	}
+	for _, f := range b.feeds {
+		cursor, ok := f.Users[oldChat]
+		if !ok {
+			continue
+		}
+		delete(f.Users, oldChat)
+		if existing, exists := f.Users[newChat]; !exists || cursor > existing {
+			f.Users[newChat] = cursor
+		}
+		b.save(f)
+	}
+}
+
 func (b *bot) checkAdd(chat int64, raw string) (*feed, string) {
 	if raw == "" {
 		return nil, "请发送有效的公网网站地址或 RSS / Atom 链接，例如 https://example.org 或 https://example.org/feed.xml"

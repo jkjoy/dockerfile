@@ -15,11 +15,18 @@ import (
 
 type message struct {
 	ID   int64 `json:"message_id"`
+	From struct {
+		ID int64 `json:"id"`
+	} `json:"from"`
+	SenderChat struct {
+		ID int64 `json:"id"`
+	} `json:"sender_chat"`
 	Chat struct {
-		ID   int64
-		Type string
-	}
-	Text string
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+	Text          string `json:"text"`
+	MigrateToChat int64  `json:"migrate_to_chat_id"`
 }
 
 type update struct {
@@ -31,33 +38,85 @@ type update struct {
 		Message message
 		Data    string
 	} `json:"callback_query"`
+	isAdmin     bool
+	botUsername string
+}
+
+func isPrivateChat(chatType string, chatID int64) bool {
+	return chatType == "private" && chatID > 0
+}
+
+func isGroupChat(chatType string, chatID int64) bool {
+	return (chatType == "group" || chatType == "supergroup") && chatID < 0
 }
 
 func (b *bot) handle(u update) reply {
-	m := u.Message
 	if q := u.Callback; q != nil {
-		m = q.Message
-		if q.ID == "" || m.ID <= 0 || q.From.ID != m.Chat.ID {
+		m := q.Message
+		if q.ID == "" || m.ID <= 0 {
 			return reply{}
 		}
-	}
-	if m.Chat.Type != "private" || m.Chat.ID <= 0 || !b.canUse(m.Chat.ID) {
+		if isPrivateChat(m.Chat.Type, m.Chat.ID) {
+			if q.From.ID != m.Chat.ID || !b.canUse(m.Chat.ID) {
+				return reply{}
+			}
+			return b.callback(m.Chat.ID, q.Data)
+		}
+		if isGroupChat(m.Chat.Type, m.Chat.ID) {
+			if !u.isAdmin {
+				return reply{alert: "仅限群主和群管理员操作。"}
+			}
+			if !b.canUseGroup(m.Chat.ID, q.From.ID) {
+				return reply{alert: "没有使用此机器人的权限。"}
+			}
+			return b.callback(m.Chat.ID, q.Data)
+		}
 		return reply{}
 	}
-	if q := u.Callback; q != nil {
-		return b.callback(m.Chat.ID, q.Data)
+
+	m := u.Message
+	if m.MigrateToChat < 0 && m.Chat.ID < 0 {
+		b.migrateChat(m.Chat.ID, m.MigrateToChat)
+		return reply{}
 	}
 	if m.Text == "" {
 		return reply{}
 	}
-	return b.command(m.Chat.ID, m.Text)
+	if isPrivateChat(m.Chat.Type, m.Chat.ID) {
+		if !b.canUse(m.Chat.ID) {
+			return reply{}
+		}
+		return b.command(m.Chat.ID, m.Text)
+	}
+	if isGroupChat(m.Chat.Type, m.Chat.ID) {
+		cmd, arg, explicit := parseGroupCommand(m.Text, u.botUsername)
+		if cmd == "" {
+			return reply{}
+		}
+		if !u.isAdmin {
+			if explicit || (cmd != "/start" && cmd != "/help") {
+				return reply{text: "仅限群主和群管理员操作。"}
+			}
+			return reply{}
+		}
+		actorID := m.From.ID
+		if m.SenderChat.ID == m.Chat.ID {
+			actorID = 0
+		}
+		if !b.canUseGroup(m.Chat.ID, actorID) {
+			return reply{}
+		}
+		return b.execCommand(m.Chat.ID, cmd, arg, true)
+	}
+	return reply{}
 }
 
 type response struct {
 	OK         bool
 	Code       int `json:"error_code"`
 	Parameters struct {
-		Retry int `json:"retry_after"`
+		Retry         int   `json:"retry_after"`
+		MigrateToChat int64 `json:"migrate_to_chat_id"`
 	}
 	Result json.RawMessage
 }
@@ -99,11 +158,48 @@ func (api telegram) send(chat, editID int64, out reply) response {
 	return api.call("sendMessage", args)
 }
 
+func (api telegram) getBotUsername() string {
+	r := api.call("getMe", map[string]any{})
+	if !r.OK {
+		return ""
+	}
+	var me struct {
+		Username string `json:"username"`
+	}
+	if json.Unmarshal(r.Result, &me) != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(me.Username))
+}
+
+func (api telegram) isGroupAdmin(chatID, userID int64) bool {
+	if chatID >= 0 || userID <= 0 {
+		return false
+	}
+	r := api.call("getChatMember", map[string]any{"chat_id": chatID, "user_id": userID})
+	if !r.OK {
+		log.Printf("Telegram getChatMember failed (code %d)", r.Code)
+		return false
+	}
+	var member struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(r.Result, &member) != nil {
+		return false
+	}
+	return member.Status == "creator" || member.Status == "administrator"
+}
+
 func (api telegram) respond(u update, out reply) {
 	chat, editID := u.Message.Chat.ID, int64(0)
 	if q := u.Callback; q != nil {
 		// Acknowledge even ignored buttons so Telegram stops the loading indicator.
-		if r := api.call("answerCallbackQuery", map[string]string{"callback_query_id": q.ID}); !r.OK {
+		ack := map[string]any{"callback_query_id": q.ID}
+		if out.alert != "" {
+			ack["text"] = out.alert
+			ack["show_alert"] = true
+		}
+		if r := api.call("answerCallbackQuery", ack); !r.OK {
 			log.Printf("Telegram answerCallbackQuery failed (code %d)", r.Code)
 		}
 		chat, editID = q.Message.Chat.ID, q.Message.ID
@@ -116,6 +212,7 @@ func (api telegram) respond(u update, out reply) {
 }
 
 func (api telegram) listen(in chan<- update, replies <-chan reply) {
+	botUsername := api.getBotUsername()
 	go api.registerCommands()
 	var offset int64
 	for {
@@ -130,6 +227,20 @@ func (api telegram) listen(in chan<- update, replies <-chan reply) {
 		}
 		for _, u := range updates {
 			offset = u.ID + 1
+			u.botUsername = botUsername
+			if q := u.Callback; q != nil {
+				if isGroupChat(q.Message.Chat.Type, q.Message.Chat.ID) {
+					u.isAdmin = api.isGroupAdmin(q.Message.Chat.ID, q.From.ID)
+				}
+			} else if isGroupChat(u.Message.Chat.Type, u.Message.Chat.ID) {
+				if cmd, _, _ := parseGroupCommand(u.Message.Text, botUsername); cmd != "" {
+					if u.Message.SenderChat.ID == u.Message.Chat.ID {
+						u.isAdmin = true
+					} else {
+						u.isAdmin = api.isGroupAdmin(u.Message.Chat.ID, u.Message.From.ID)
+					}
+				}
+			}
 			in <- u
 			api.respond(u, <-replies)
 		}
@@ -167,7 +278,14 @@ func (b *bot) delivered(d delivery) {
 	switch {
 	case r.OK:
 		f.Users[d.chat]++
-		b.after[d.chat] = time.Now().Add(time.Second)
+		cooldown := time.Second
+		if d.chat < 0 {
+			cooldown = 3 * time.Second
+		}
+		b.after[d.chat] = time.Now().Add(cooldown)
+	case r.Parameters.MigrateToChat < 0:
+		b.migrateChat(d.chat, r.Parameters.MigrateToChat)
+		return
 	case r.Code == 403:
 		delete(f.Users, d.chat)
 		delete(b.after, d.chat)
@@ -197,7 +315,7 @@ func (b *bot) run(api telegram, interval time.Duration) {
 		for _, f := range b.feeds {
 			active := false
 			for chat, cursor := range f.Users {
-				if !b.canUse(chat) {
+				if !b.canDeliver(chat) {
 					continue
 				}
 				active = true
@@ -333,8 +451,8 @@ func main() {
 	if v := strings.TrimSpace(os.Getenv("ALLOWED_USERS")); v != "" {
 		for _, s := range strings.Split(v, ",") {
 			id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-			if err != nil || id <= 0 {
-				log.Fatal("ALLOWED_USERS must be comma-separated Telegram user IDs")
+			if err != nil || id == 0 {
+				log.Fatal("ALLOWED_USERS must be comma-separated Telegram user or group IDs")
 			}
 			allowed[id] = true
 		}
