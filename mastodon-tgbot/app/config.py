@@ -49,7 +49,7 @@ class Settings:
     database_path: Path = Path("data/bot.db")
     encryption_key: str | None = None
     app_name: str = "Mastodon Telegram Bot"
-    app_website: str = "https://github.com/example/mastodon-tgbot"
+    app_website: str = "https://tgbot.nai9.com"
     telegram_proxy_url: str | None = None
     mastodon_proxy_url: str | None = None
     poll_interval_seconds: int = 30
@@ -88,8 +88,8 @@ class Settings:
             database_path=Path(os.getenv("DATABASE_PATH", "data/bot.db").strip() or "data/bot.db"),
             encryption_key=_clean_optional(os.getenv("ENCRYPTION_KEY")),
             app_name=os.getenv("APP_NAME", "Mastodon Telegram Bot").strip() or "Mastodon Telegram Bot",
-            app_website=os.getenv("APP_WEBSITE", "https://github.com/example/mastodon-tgbot").strip()
-            or "https://github.com/example/mastodon-tgbot",
+            app_website=os.getenv("APP_WEBSITE", "https://tgbot.nai9.com").strip()
+            or "https://tgbot.nai9.com",
             telegram_proxy_url=tg_proxy,
             mastodon_proxy_url=masto_proxy,
             poll_interval_seconds=max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30"))),

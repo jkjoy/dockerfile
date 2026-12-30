@@ -119,5 +119,18 @@ async def test_notification_dedup_and_message_links(tmp_path):
         assert updated.favourited is True
         assert updated.reblogged is True
         assert updated.bookmarked is True
+
+        saved_app = await db.save_oauth_app(
+            "https://example.social",
+            "cid-1",
+            "sec-1",
+            app_name="Mastodon Telegram Bot",
+            website="https://tgbot.nai9.com",
+        )
+        assert saved_app.website == "https://tgbot.nai9.com"
+        fetched_app = await db.get_oauth_app("https://example.social")
+        assert fetched_app is not None
+        assert fetched_app.app_name == "Mastodon Telegram Bot"
+        assert fetched_app.website == "https://tgbot.nai9.com"
     finally:
         await db.close()

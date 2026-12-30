@@ -255,7 +255,11 @@ class BotController:
 
         try:
             app_record = await self.db.get_oauth_app(instance_url)
-            if app_record is None:
+            if (
+                app_record is None
+                or app_record.app_name != self.settings.app_name
+                or app_record.website != self.settings.app_website
+            ):
                 registered = await self.mastodon.register_app(
                     instance_url,
                     app_name=self.settings.app_name,
@@ -265,6 +269,8 @@ class BotController:
                     instance_url,
                     str(registered["client_id"]),
                     str(registered["client_secret"]),
+                    app_name=self.settings.app_name,
+                    website=self.settings.app_website,
                 )
         except Exception as exc:
             logger.exception("Failed to register OAuth app on %s", instance_url)

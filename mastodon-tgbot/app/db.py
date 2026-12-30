@@ -27,6 +27,8 @@ class OAuthAppRecord:
     instance_url: str
     client_id: str
     client_secret: str
+    app_name: str = ""
+    website: str = ""
 
 
 @dataclass
@@ -91,6 +93,8 @@ CREATE TABLE IF NOT EXISTS oauth_apps (
     instance_url TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
     client_secret TEXT NOT NULL,
+    app_name TEXT NOT NULL DEFAULT '',
+    website TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
@@ -183,6 +187,16 @@ class Database:
         if "platform" not in cols:
             await self._conn.execute(
                 "ALTER TABLE accounts ADD COLUMN platform TEXT NOT NULL DEFAULT 'mastodon'"
+            )
+        cursor = await self._conn.execute("PRAGMA table_info(oauth_apps)")
+        oauth_cols = {row["name"] for row in await cursor.fetchall()}
+        if "app_name" not in oauth_cols:
+            await self._conn.execute(
+                "ALTER TABLE oauth_apps ADD COLUMN app_name TEXT NOT NULL DEFAULT ''"
+            )
+        if "website" not in oauth_cols:
+            await self._conn.execute(
+                "ALTER TABLE oauth_apps ADD COLUMN website TEXT NOT NULL DEFAULT ''"
             )
         await self._conn.commit()
 
@@ -289,32 +303,45 @@ class Database:
         row = await cursor.fetchone()
         if row is None:
             return None
+        keys = row.keys()
         return OAuthAppRecord(
             instance_url=row["instance_url"],
             client_id=row["client_id"],
             client_secret=self.cipher.decrypt(row["client_secret"]),
+            app_name=str(row["app_name"]) if "app_name" in keys and row["app_name"] else "",
+            website=str(row["website"]) if "website" in keys and row["website"] else "",
         )
 
     async def save_oauth_app(
-        self, instance_url: str, client_id: str, client_secret: str
+        self,
+        instance_url: str,
+        client_id: str,
+        client_secret: str,
+        *,
+        app_name: str = "",
+        website: str = "",
     ) -> OAuthAppRecord:
         now = int(time.time())
         enc_secret = self.cipher.encrypt(client_secret)
         await self.conn.execute(
             """
-            INSERT INTO oauth_apps (instance_url, client_id, client_secret, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO oauth_apps (instance_url, client_id, client_secret, app_name, website, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(instance_url) DO UPDATE SET
                 client_id = excluded.client_id,
-                client_secret = excluded.client_secret
+                client_secret = excluded.client_secret,
+                app_name = excluded.app_name,
+                website = excluded.website
             """,
-            (instance_url, client_id, enc_secret, now),
+            (instance_url, client_id, enc_secret, app_name, website, now),
         )
         await self.conn.commit()
         return OAuthAppRecord(
             instance_url=instance_url,
             client_id=client_id,
             client_secret=client_secret,
+            app_name=app_name,
+            website=website,
         )
 
     # ---------- Mastodon Accounts ----------
